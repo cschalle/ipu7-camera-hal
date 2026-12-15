@@ -16,6 +16,7 @@
 
 #include <cerrno>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include <queue>
@@ -36,6 +37,7 @@
 #include "libcamera/internal/device_enumerator.h"
 #include "libcamera/internal/media_device.h"
 #include "libcamera/internal/pipeline_handler.h"
+#include "libcamera/internal/request.h"
 #include <libcamera/internal/formats.h>
 
 #include "Frames.h"
@@ -227,9 +229,20 @@ class IPU7CameraConfiguration : public CameraConfiguration {
 
     Status validate() override;
 
+    StreamRole streamRole(unsigned int index) const {
+        return index < mStreamRoles.size() ? mStreamRoles[index] : StreamRole::Viewfinder;
+    }
+    void addStreamRole(StreamRole role) { mStreamRoles.push_back(role); }
+
  private:
     const unsigned int kMaxBufferCount = 6;
     IPU7CameraData* mData;
+    /*
+     * Upstream StreamConfiguration no longer carries a role; generateConfiguration()
+     * and configure() run on the same IPU7CameraConfiguration instance, so the role
+     * each stream was generated for is tracked here instead, indexed like config_.
+     */
+    std::vector<StreamRole> mStreamRoles;
 };
 
 class PipelineHandlerIPU7 : public PipelineHandler {
@@ -238,7 +251,7 @@ class PipelineHandlerIPU7 : public PipelineHandler {
     virtual ~PipelineHandlerIPU7();
 
     std::unique_ptr<CameraConfiguration>
-    generateConfiguration(Camera* camera, Span<const StreamRole> roles) override;
+    generateConfiguration(Camera* camera, std::span<const StreamRole> roles) override;
     int configure(Camera* camera, CameraConfiguration* config) override;
 
     int exportFrameBuffers(Camera* camera, Stream* stream,
@@ -533,7 +546,7 @@ void IPU7CameraData::metadataReady(unsigned int frameNumber, int64_t sequence) {
     ControlList metadata;
     if (info) {
         updateMetadataResult(sequence, info->request->controls(), metadata);
-        pipe()->completeMetadata(info->request, metadata);
+        info->request->_d()->metadata().merge(metadata);
     }
 
     mFrameInfo->metadataReady(frameNumber, sequence, metadata);
@@ -571,7 +584,7 @@ void IPU7CameraData::shutterReady(unsigned int frameNumber, int64_t timestamp) {
         }
         // LIBCAMERA_NONE_UPSTREAM_E
         metadata.set(controls::SensorTimestamp, timestamp);
-        pipe()->completeMetadata(info->request, metadata);
+        info->request->_d()->metadata().merge(metadata);
     }
 
     mFrameInfo->shutterReady(frameNumber, timestamp);
@@ -1335,7 +1348,7 @@ CameraConfiguration::Status IPU7CameraConfiguration::validate() {
     for (unsigned int i = 0; i < config_.size(); ++i) {
         const StreamConfiguration originalCfg = config_[i];
         StreamConfiguration *cfg = &config_[i];
-        switch (cfg->role) {
+        switch (streamRole(i)) {
         case StreamRole::StillCapture:
             if (stillStreamIndex >= IPU7CameraData::kStillStreamNum) return Invalid;
             cfg->setStream(&(mData->mStillStreams[stillStreamIndex]));
@@ -1400,7 +1413,7 @@ PipelineHandlerIPU7::~PipelineHandlerIPU7() {
 }
 
 std::unique_ptr<CameraConfiguration>
-PipelineHandlerIPU7::generateConfiguration(Camera* camera, Span<const StreamRole> roles) {
+PipelineHandlerIPU7::generateConfiguration(Camera* camera, std::span<const StreamRole> roles) {
     LOG(IPU7, Info) << "PipelineHandlerIPU7::generateConfiguration()";
     IPU7CameraData *data = cameraData(camera);
     std::unique_ptr<IPU7CameraConfiguration> config =
@@ -1419,7 +1432,7 @@ PipelineHandlerIPU7::generateConfiguration(Camera* camera, Span<const StreamRole
         // set default size to max size
         cfg.size = sizes.at(0).max;
         cfg.pixelFormat = pixelFormat;
-        cfg.role = role;
+        config->addStreamRole(role);
         config->addConfiguration(cfg);
         LOG(IPU7, Debug) << "generate config " << pixelFormat << " size " << cfg.toString();
     }
@@ -1451,9 +1464,9 @@ int PipelineHandlerIPU7::configure(Camera* camera, CameraConfiguration* c) {
         data->mStreamList.streams[i].max_buffers = cfg.bufferCount;
         data->mStreamList.streams[i].id = i;
         data->mStreamList.streams[i].streamType = icamera::CAMERA_STREAM_OUTPUT;
-        LOG(IPU7, Info) << "configure(): " << cfg.toString() << " role " << cfg.role;
+        LOG(IPU7, Info) << "configure(): " << cfg.toString() << " role " << config->streamRole(i);
 
-        switch (cfg.role) {
+        switch (config->streamRole(i)) {
             case StreamRole::StillCapture:
                 data->mStreamList.streams[i].usage = icamera::CAMERA_STREAM_STILL_CAPTURE;
                 break;
@@ -1521,7 +1534,7 @@ bool PipelineHandlerIPU7::match(DeviceEnumerator* enumerator) {
     LOG(IPU7, Info) << "PipelineHandlerIPU7::match()";
 
     DeviceMatch isysDm("intel-ipu7");
-    MediaDevice* isysDev = acquireMediaDevice(enumerator, isysDm);
+    std::shared_ptr<MediaDevice> isysDev = acquireMediaDevice(enumerator, isysDm);
     if (!isysDev) return false;
 
     setup();
@@ -1606,6 +1619,6 @@ void PipelineHandlerIPU7::tearDown() {
     icamera::PlatformData::releaseInstance();
 }
 
-REGISTER_PIPELINE_HANDLER(PipelineHandlerIPU7)
+REGISTER_PIPELINE_HANDLER(PipelineHandlerIPU7, "ipu7")
 
 } /* namespace libcamera */

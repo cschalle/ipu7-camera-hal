@@ -81,8 +81,8 @@ static const ValuePair<camera_antibanding_mode_t> antibandingModeMap[] = {
 };
 
 static const ValuePair<camera_statistics_face_detect_mode_t> faceDetectModeMap[] = {
-    {controls::FaceDetectModeOff, CAMERA_STATISTICS_FACE_DETECT_MODE_OFF},
-    {controls::FaceDetectModeSimple, CAMERA_STATISTICS_FACE_DETECT_MODE_SIMPLE},
+    {controls::draft::FaceDetectModeOff, CAMERA_STATISTICS_FACE_DETECT_MODE_OFF},
+    {controls::draft::FaceDetectModeSimple, CAMERA_STATISTICS_FACE_DETECT_MODE_SIMPLE},
 };
 
 template <typename T>
@@ -355,8 +355,7 @@ void ParameterConverter::initializeCapabilities(int cameraId, const ControlList&
     }
 
     // Fixme, assign max crop to scaler crop
-    const Size &pixelArraySize = properties.get(properties::PixelArraySize).value_or(Size{});
-    Rectangle maxScalerCrop = Rectangle{ pixelArraySize };
+    Rectangle maxScalerCrop = properties.get(properties::PixelArrayArea).value_or(Rectangle{});
     controls[&controls::ScalerCrop] = ControlInfo(maxScalerCrop, maxScalerCrop, maxScalerCrop);
 
     std::vector<ControlValue> sceneModes{
@@ -379,16 +378,16 @@ void ParameterConverter::initializeCapabilities(int cameraId, const ControlList&
         int32_t ctrlValue = 0;
         if (getCtlValue(static_cast<camera_statistics_face_detect_mode_t>(mode), faceDetectModeMap,
                         ARRAY_SIZE(faceDetectModeMap), &ctrlValue)) {
-            if (ctrlValue != controls::FaceDetectModeOff) {
+            if (ctrlValue != controls::draft::FaceDetectModeOff) {
                 sceneModes.push_back(static_cast<uint8_t>(controls::SceneModeFacePriority));
                 // must support use scene mode when SceneModeFacePriority is supported
                 supported3AModes.push_back(static_cast<uint8_t>(controls::Mode3AUseSceneMode));
             }
-            faceDetectModes.push_back(static_cast<uint8_t>(ctrlValue));
+            faceDetectModes.push_back(ctrlValue);
         }
     }
     if (!faceDetectModes.empty())
-        controls[&controls::FaceDetectMode] = ControlInfo(faceDetectModes);
+        controls[&controls::draft::FaceDetectMode] = ControlInfo(faceDetectModes);
 
     controls[&controls::SceneMode] = ControlInfo(sceneModes);
     if (!supported3AModes.empty()) {
@@ -400,9 +399,11 @@ void ParameterConverter::initProperties(int cameraId, ControlList& properties) {
     std::string str = "sensor.info.pixelArraySize";
     auto pixel = PlatformData::getInt32StaticMetadata(cameraId, str);
     if (pixel.size() == 2) {
-        Size pixelArraySize(pixel[0], pixel[1]);
+        /* PixelArrayArea's top-left corner is always (0,0) per its
+         * documentation, so this one Rectangle also serves as the maximum
+         * scaler crop. */
         Rectangle cropMax(0, 0, pixel[0], pixel[1]);
-        properties.set(properties::PixelArraySize, pixelArraySize);
+        properties.set(properties::PixelArrayArea, cropMax);
         properties.set(properties::ScalerCropMaximum, cropMax);
     }
 
@@ -721,8 +722,8 @@ void ParameterConverter::controls2DataContext(int cameraId, const ControlList& c
     context->zoomRegion = {scalerCrop.x, scalerCrop.y, static_cast<int32_t>(scalerCrop.width),
                            static_cast<int32_t>(scalerCrop.height), context->zoomRegion.ratio};
 
-    // controls::FaceDetectMode
-    auto faceMode = controls.get(controls::FaceDetectMode);
+    // controls::draft::FaceDetectMode
+    auto faceMode = controls.get(controls::draft::FaceDetectMode);
     if (faceMode) {
         camera_statistics_face_detect_mode_t fdMode = CAMERA_STATISTICS_FACE_DETECT_MODE_OFF;
         getHalValue(*faceMode, faceDetectModeMap, ARRAY_SIZE(faceDetectModeMap), &fdMode);
@@ -751,8 +752,8 @@ void ParameterConverter::convertFaceParameters(const FaceDetectionResult* faceRe
             scores.push_back(faceResult->faceScores[i]);
         }
 
-        controls.set(controls::FaceDetectFaceRectangles, rectangles);
-        controls.set(controls::FaceDetectFaceScores, scores);
+        controls.set(controls::draft::FaceDetectFaceRectangles, rectangles);
+        controls.set(controls::draft::FaceDetectFaceScores, scores);
     }
 }
 
