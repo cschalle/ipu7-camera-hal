@@ -45,12 +45,12 @@ AEStateMachine::~AEStateMachine() {
  */
 int AEStateMachine::processState(uint8_t controlMode, uint8_t sceneMode,
                                       const AeControls& aeControls) {
-    if (controlMode == controls::Mode3AOff) {
+    if (controlMode == kControlModeOff) {
         LOG(IPU7MetaData, Debug) << " Set AE offMode";
         mCurrentAeMode = &mOffMode;
     } else {
-        // Mode3AAuto
-        if (aeControls.aeMode == controls::AeModeOff) {
+        // kControlModeAuto
+        if (aeControls.aeMode == kAeModeOff) {
             LOG(IPU7MetaData, Debug) << " Set AE offMode with AE mode " << aeControls.aeMode;
             mCurrentAeMode = &mOffMode;
         } else {
@@ -91,14 +91,33 @@ AEModeBase::AEModeBase()
 }
 
 void AEModeBase::updateResult(ControlList& metadata) {
-    metadata.set(controls::AeMode, mLastAeControls.aeMode);
-    metadata.set(controls::AeLocked, mLastAeControls.aeLock);
+    /* libcamera has no AeMode or AeLocked control to report through;
+     * AeEnable is reported back implicitly by the AE state reported
+     * below. */
     metadata.set(controls::draft::AePrecaptureTrigger, mLastAeControls.aePreCaptureTrigger);
-    metadata.set(controls::draft::AeState, mCurrentAeState);
+
+    /* Map the richer internal state (see AEStateMachine.h) down onto
+     * libcamera's 3-value controls::AeState. */
+    int32_t realAeState;
+    switch (mCurrentAeState) {
+    case kAeStateSearching:
+    case kAeStatePrecapture:
+        realAeState = controls::AeStateSearching;
+        break;
+    case kAeStateConverged:
+    case kAeStateLocked:
+    case kAeStateFlashRequired:
+        realAeState = controls::AeStateConverged;
+        break;
+    default:
+        realAeState = controls::AeStateIdle;
+        break;
+    }
+    metadata.set(controls::AeState, realAeState);
 }
 
 void AEModeBase::resetState() {
-    mCurrentAeState = controls::AeModeOff;
+    mCurrentAeState = kAeStateInactive;
     mLastAeConvergedFlag = false;
     mAeRunCount = 0;
     mAeConvergedCount = 0;
@@ -117,7 +136,7 @@ int AEModeOff::processState(uint8_t controlMode, uint8_t sceneMode,
     mLastSceneMode = sceneMode;
     mLastControlMode = controlMode;
 
-    if (controlMode == controls::Mode3AOff || aeControls.aeMode == controls::AeModeOff) {
+    if (controlMode == kControlModeOff || aeControls.aeMode == kAeModeOff) {
         resetState();
     } else {
         LOG(IPU7MetaData, Error) << "AE State machine should not be OFF! - Fix bug";
@@ -154,29 +173,30 @@ int AEModeAuto::processState(uint8_t controlMode, uint8_t sceneMode,
         // IF the EV did not change.
         mEvChanged = (mLastAeControls.evCompensation != aeControls.evCompensation) ? true : false;
 
-        if (!mEvChanged) mCurrentAeState = controls::draft::AeStateLocked;
-    } else if (aeControls.aeMode != mLastAeControls.aeMode ||
-               (controlMode == controls::Mode3AUseSceneMode && sceneMode != mLastSceneMode)) {
+        if (!mEvChanged) mCurrentAeState = kAeStateLocked;
+    } else if (aeControls.aeMode != mLastAeControls.aeMode) {
+        /* libcamera has no SceneMode, so a scene-mode change can no
+         * longer be a reason to reset state here. */
         resetState();
     } else {
         switch (mCurrentAeState) {
-            case controls::draft::AeStateLocked:
-                mCurrentAeState = controls::draft::AeStateInactive;
+            case kAeStateLocked:
+                mCurrentAeState = kAeStateInactive;
                 break;
-            case controls::draft::AeStateSearching:
-            case controls::draft::AeStateInactive:
-            case controls::draft::AeStateConverged:
-            case controls::draft::AeStateFlashRequired:
-            case controls::draft::AeStatePrecapture:
+            case kAeStateSearching:
+            case kAeStateInactive:
+            case kAeStateConverged:
+            case kAeStateFlashRequired:
+            case kAeStatePrecapture:
                 if (aeControls.aePreCaptureTrigger == controls::draft::AePrecaptureTriggerStart)
-                    mCurrentAeState = controls::draft::AeStatePrecapture;
+                    mCurrentAeState = kAeStatePrecapture;
 
                 if (aeControls.aePreCaptureTrigger == controls::draft::AePrecaptureTriggerCancel)
-                    mCurrentAeState = controls::draft::AeStateInactive;
+                    mCurrentAeState = kAeStateInactive;
                 break;
             default:
                 LOG(IPU7MetaData, Error) << "Invalid AE state!, State set to INACTIVE";
-                mCurrentAeState = controls::draft::AeStateInactive;
+                mCurrentAeState = kAeStateInactive;
                 break;
         }
     }
@@ -190,30 +210,30 @@ int AEModeAuto::processState(uint8_t controlMode, uint8_t sceneMode,
 int AEModeAuto::processResult(bool aeConverged, ControlList& metadata) {
     uint8_t aeState = mCurrentAeState;
     switch (mCurrentAeState) {
-        case controls::draft::AeStateLocked:
+        case kAeStateLocked:
             // do nothing
             break;
-        case controls::draft::AeStateSearching:
-        case controls::draft::AeStateInactive:
-        case controls::draft::AeStateConverged:
-        case controls::draft::AeStateFlashRequired:
-        case controls::draft::AeStatePrecapture:
+        case kAeStateSearching:
+        case kAeStateInactive:
+        case kAeStateConverged:
+        case kAeStateFlashRequired:
+        case kAeStatePrecapture:
             if (aeConverged) {
                 mEvChanged = false;  // converged -> reset
                 if (mLastAeControls.aeLock) {
-                    mCurrentAeState = controls::draft::AeStateLocked;
+                    mCurrentAeState = kAeStateLocked;
                 } else {
-                    mCurrentAeState = controls::draft::AeStateConverged;
+                    mCurrentAeState = kAeStateConverged;
                 }
             }
 
-            if (mCurrentAeState != controls::draft::AeStatePrecapture && !aeConverged) {
-                mCurrentAeState = controls::draft::AeStateSearching;
+            if (mCurrentAeState != kAeStatePrecapture && !aeConverged) {
+                mCurrentAeState = kAeStateSearching;
             }
             break;
         default:
             LOG(IPU7MetaData, Error) << "Invalid AE state!, State set to INACTIVE";
-            mCurrentAeState = controls::draft::AeStateInactive;
+            mCurrentAeState = kAeStateInactive;
             break;
     }
 

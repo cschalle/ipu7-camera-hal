@@ -315,7 +315,7 @@ IPU7CameraData::IPU7CameraData(PipelineHandler* pipe, int32_t cameraId)
     mc->resetAllLinks();
 
     bool zslEnable = PlatformData::isHALZslSupported(mCameraId);
-    mFrameInfo = std::make_unique<IPUFrames>(zslEnable);
+    mFrameInfo = std::make_unique<IPUFrames>(mCameraId, zslEnable);
 
     V4l2DeviceFactory::createDeviceFactory(mCameraId);
     mProducer = createBufferProducer();

@@ -59,7 +59,7 @@ static const int MAX_AF_FRAME_COUNT_TIMEOUT = 60;  // 2 seconds if 30fps
 AFStateMachine::AFStateMachine(int cameraId) : mCameraId(cameraId) {
     LOG(IPU7MetaData, Debug) << "id" << mCameraId << " " << __func__;
     mCurrentAfMode = &mAutoMode;
-    mLastAfControls = {controls::AfModeAuto, controls::AfTriggerIdle};
+    mLastAfControls = {controls::AfModeAuto, kAfTriggerNone};
 }
 
 AFStateMachine::~AFStateMachine() {
@@ -70,16 +70,17 @@ int AFStateMachine::processTriggers(uint8_t afTrigger, uint8_t afMode) {
     if (afMode != mLastAfControls.afMode) {
         LOG(IPU7MetaData, Debug) << "Change of AF mode from " << mLastAfControls.afMode << " to "
                                  << afMode;
+        /* Real AfMode has only Manual/Auto/Continuous (no Macro, and no
+         * Video/Picture split for continuous); both HAL cases already routed
+         * to the same state here, so collapsing them is a no-op. */
         switch (afMode) {
             case controls::AfModeAuto:
-            case controls::AfModeMacro:
                 mCurrentAfMode = &mAutoMode;
                 break;
-            case controls::AfModeContinuosVideo:
-            case controls::AfModeContinuosPicture:
+            case controls::AfModeContinuous:
                 mCurrentAfMode = &mContinuousPictureMode;
                 break;
-            case controls::AfModeOff:
+            case controls::AfModeManual:
                 mCurrentAfMode = &mOffMode;
                 break;
             default:
@@ -105,9 +106,9 @@ int AFStateMachine::processResult(int internalAfState, bool lensMoving,
  * AF MODE   -  BASE
  ******************************************************************************/
 AFModeBase::AFModeBase()
-        : mLastAfControls{controls::AfModeAuto, controls::AfTriggerIdle},
+        : mLastAfControls{controls::AfModeAuto, kAfTriggerNone},
           mCurrentAfState(controls::AfStateIdle),
-          mLensState(controls::LensStateStationary),
+          mLensState(false),
           mLastActiveTriggerTime(0),
           mFramesSinceTrigger(0) {}
 
@@ -142,9 +143,14 @@ void AFModeBase::updateResult(ControlList& controls) {
                              << " lens state = " << mLensState;
 
     controls.set(controls::AfMode, mLastAfControls.afMode);
-    controls.set(controls::AfTrigger, mLastAfControls.afTrigger);
+    /* kAfTriggerNone is an internal sentinel, not an AfTrigger value; only
+     * echo back a trigger the app actually sent. */
+    if (mLastAfControls.afTrigger == controls::AfTriggerStart ||
+        mLastAfControls.afTrigger == controls::AfTriggerCancel) {
+        controls.set(controls::AfTrigger, mLastAfControls.afTrigger);
+    }
     controls.set(controls::AfState, mCurrentAfState);
-    controls.set(controls::LensState, mLensState);
+    /* libcamera has no LensState control to report through. */
 }
 
 void AFModeBase::resetTrigger(usecs_t triggerTime) {
@@ -153,7 +159,7 @@ void AFModeBase::resetTrigger(usecs_t triggerTime) {
 }
 
 void AFModeBase::resetState() {
-    mCurrentAfState = controls::AfTriggerIdle;
+    mCurrentAfState = controls::AfStateIdle;
 }
 
 void AFModeBase::checkIfFocusTimeout() {
@@ -199,7 +205,7 @@ int AFModeOff::processResult(int internalAfState, bool lensMoving, ControlList& 
     LOG(IPU7MetaData, Debug) << __func__;
 
     mCurrentAfState = controls::AfStateIdle;
-    mLensState = lensMoving ? controls::LensStateMoving : controls::LensStateStationary;
+    mLensState = lensMoving;
     updateResult(controls);
 
     return 0;
@@ -230,7 +236,7 @@ int AFModeAuto::processTriggers(uint8_t afTrigger, uint8_t afMode) {
 }
 
 int AFModeAuto::processResult(int internalAfState, bool lensMoving, ControlList& controls) {
-    mLensState = lensMoving ? controls::LensStateMoving : controls::LensStateStationary;
+    mLensState = lensMoving;
     if (mLastActiveTriggerTime != 0) {
         switch (internalAfState) {
             case icamera::AF_STATE_LOCAL_SEARCH:
@@ -270,62 +276,41 @@ AFModeContinuousPicture::AFModeContinuousPicture() : AFModeBase() {
 
 int AFModeContinuousPicture::processTriggers(uint8_t afTrigger, uint8_t afMode) {
     LOG(IPU7MetaData, Debug) << __func__ << " afMode " << afMode << " trigger " << afTrigger;
-    AFModeBase::processTriggers(afTrigger, afMode);
-    // Override AF state if we just got an AF TRIGGER CANCEL
-    if (mLastAfControls.afTrigger == controls::AfTriggerCancel) {
-        /* Scan is supposed to be restarted, which we try by triggering a new
-         * scan. (see AFStateMachine::processTriggers)
-         * This however, doesn't do anything at all, because AIQ does not
-         * want to play ball, at least yet.
-         *
-         * We can skip state transitions when allowed by the state
-         * machine documentation, so skip INACTIVE, also skip PASSIVE_SCAN if
-         * possible and go directly to either PASSIVE_FOCUSED or UNFOCUSED
-         */
-        switch (mCurrentAfState) {
-            case controls::AfStateFocused:
-                mCurrentAfState = controls::AfStateFocused;
-                break;
-            default:
-                mCurrentAfState = controls::AfStateIdle;
-                break;
-        }
-    }
 
-    if (mLastAfControls.afTrigger == controls::AfTriggerStart) {
-        mCurrentAfState = controls::AfStateScanning;
-    }
+    /* AfTrigger is documented as ignored while AfMode is Continuous: unlike
+     * Auto mode, a scan here starts and ends on its own. */
+    mLastAfControls.afTrigger = afTrigger;
+    mLastAfControls.afMode = afMode;
 
     return 0;
 }
 
 int AFModeContinuousPicture::processResult(int internalAfState, bool lensMoving,
                                                 ControlList& controls) {
-    mLensState = lensMoving ? controls::LensStateMoving : controls::LensStateStationary;
-    // state transition from locked state are only allowed via triggers, which
-    // are handled in the currentAFMode processTriggers() and below in this
-    // function.
-    if (mCurrentAfState != controls::AfStateFocused && mCurrentAfState != controls::AfStateFailed) {
-        switch (internalAfState) {
-            case icamera::AF_STATE_LOCAL_SEARCH:
-            case icamera::AF_STATE_EXTENDED_SEARCH:
-                LOG(IPU7MetaData, Debug) << __PRETTY_FUNCTION__ << " AF state SCANNING";
-                mCurrentAfState = controls::AfStateScanning;
-                break;
-            case icamera::AF_STATE_SUCCESS:
-                mCurrentAfState = controls::AfStateFocused;
-                LOG(IPU7MetaData, Debug) << __PRETTY_FUNCTION__ << " AF state FOCUSED";
-                if (mLastActiveTriggerTime != 0) resetTrigger(0);
-                break;
-            case icamera::AF_STATE_FAIL:
-                mCurrentAfState = controls::AfStateFailed;
-                LOG(IPU7MetaData, Debug) << __PRETTY_FUNCTION__ << " AF state FAILED";
-                if (mLastActiveTriggerTime != 0) resetTrigger(0);
-                break;
-            case icamera::AF_STATE_IDLE:
-            default:
-                break;
-        }
+    mLensState = lensMoving;
+    /* Continuous mode has no lock to hold: a scan can start again on its
+     * own at any time, including right after a Focused or Failed result, so
+     * every internalAfState is followed here regardless of the current
+     * state. */
+    switch (internalAfState) {
+        case icamera::AF_STATE_LOCAL_SEARCH:
+        case icamera::AF_STATE_EXTENDED_SEARCH:
+            LOG(IPU7MetaData, Debug) << __PRETTY_FUNCTION__ << " AF state SCANNING";
+            mCurrentAfState = controls::AfStateScanning;
+            break;
+        case icamera::AF_STATE_SUCCESS:
+            mCurrentAfState = controls::AfStateFocused;
+            LOG(IPU7MetaData, Debug) << __PRETTY_FUNCTION__ << " AF state FOCUSED";
+            if (mLastActiveTriggerTime != 0) resetTrigger(0);
+            break;
+        case icamera::AF_STATE_FAIL:
+            mCurrentAfState = controls::AfStateFailed;
+            LOG(IPU7MetaData, Debug) << __PRETTY_FUNCTION__ << " AF state FAILED";
+            if (mLastActiveTriggerTime != 0) resetTrigger(0);
+            break;
+        case icamera::AF_STATE_IDLE:
+        default:
+            break;
     }
 
     checkIfFocusTimeout();

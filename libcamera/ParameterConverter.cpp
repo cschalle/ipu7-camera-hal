@@ -22,6 +22,8 @@
 #include "ParameterConverter.h"
 #include "PlatformData.h"
 #include "ParamDataType.h"
+#include "CameraContext.h"
+#include "AiqResultStorage.h"
 
 namespace libcamera {
 using namespace icamera;
@@ -38,22 +40,24 @@ struct ValuePair {
 };
 
 static const ValuePair<camera_awb_mode_t> awbModeMap[] = {
-    {controls::AwbAuto, AWB_MODE_AUTO},
-    {controls::AwbIncandescent, AWB_MODE_INCANDESCENT},
-    //{controls::AwbTungsten, },
-    {controls::AwbFluorescent, AWB_MODE_FLUORESCENT},
-    //{controls::AwbIndoor, },
-    {controls::AwbDaylight, AWB_MODE_DAYLIGHT},
-    {controls::AwbCloudy, AWB_MODE_FULL_OVERCAST},
-    //{controls::AwbCustom, },
+    {controls::AwbModeAuto, AWB_MODE_AUTO},
+    {controls::AwbModeIncandescent, AWB_MODE_INCANDESCENT},
+    //{controls::AwbModeTungsten, },
+    {controls::AwbModeFluorescent, AWB_MODE_FLUORESCENT},
+    //{controls::AwbModeIndoor, },
+    {controls::AwbModeDaylight, AWB_MODE_DAYLIGHT},
+    {controls::AwbModeCloudy, AWB_MODE_FULL_OVERCAST},
+    //{controls::AwbModeCustom, },
 };
 
+/* libcamera's AfMode has only Manual/Auto/Continuous (no Macro, and no
+ * Video/Picture split for continuous -- AFStateMachine already treats both
+ * the same way internally), so those HAL modes have no distinct control value
+ * to be reached through and are intentionally left unmapped here. */
 static const ValuePair<camera_af_mode_t> afModeMap[] = {
-    {controls::AfModeOff, AF_MODE_OFF},
+    {controls::AfModeManual, AF_MODE_OFF},
     {controls::AfModeAuto, AF_MODE_AUTO},
-    {controls::AfModeMacro, AF_MODE_MACRO},
-    {controls::AfModeContinuosVideo, AF_MODE_CONTINUOUS_VIDEO},
-    {controls::AfModeContinuosPicture, AF_MODE_CONTINUOUS_PICTURE},
+    {controls::AfModeContinuous, AF_MODE_CONTINUOUS_PICTURE},
 };
 
 static const ValuePair<camera_test_pattern_mode_t> testPatternMap[] = {
@@ -65,25 +69,51 @@ static const ValuePair<camera_test_pattern_mode_t> testPatternMap[] = {
     {controls::draft::TestPatternModeCustom1, TEST_PATTERN_CUSTOM1},
 };
 
-static const ValuePair<camera_tonemap_mode_t> tonemapModesTable[] = {
-    {controls::ToneMapModeContrastCurve, TONEMAP_MODE_CONTRAST_CURVE},
-    {controls::TonemapModeFast, TONEMAP_MODE_FAST},
-    {controls::TonemapModeHighQuality, TONEMAP_MODE_HIGH_QUALITY},
-    {controls::TonemapModeGammaValue, TONEMAP_MODE_GAMMA_VALUE},
-    {controls::TonemapModePresetCurve, TONEMAP_MODE_PRESET_CURVE},
-};
+/* libcamera has no control to select a tonemap mode or supply tonemap
+ * curves at all, so manual tonemap curve selection is no longer reachable
+ * through libcamera controls; see convertTonemapControls(), which now just
+ * leaves icamera's own internal default (TONEMAP_MODE_CONTRAST_CURVE with its
+ * default curve) untouched instead of looking anything up from a control. */
 
-static const ValuePair<camera_antibanding_mode_t> antibandingModeMap[] = {
-    {controls::AeAntiBandingModeOff, ANTIBANDING_MODE_OFF},
-    {controls::AeAntiBandingMode50Hz, ANTIBANDING_MODE_50HZ},
-    {controls::AeAntiBandingMode60Hz, ANTIBANDING_MODE_60HZ},
-    {controls::AeAntiBandingModeAuto, ANTIBANDING_MODE_AUTO},
-};
+/* libcamera has no single AeAntiBandingMode enum; flicker avoidance is
+ * split into AeFlickerMode (Off/Manual/Auto) and a separate AeFlickerPeriod
+ * (manual period in us). See initializeCapabilities()/controls2DataContext()
+ * for the mapping between those two controls and camera_antibanding_mode_t. */
 
 static const ValuePair<camera_statistics_face_detect_mode_t> faceDetectModeMap[] = {
     {controls::draft::FaceDetectModeOff, CAMERA_STATISTICS_FACE_DETECT_MODE_OFF},
     {controls::draft::FaceDetectModeSimple, CAMERA_STATISTICS_FACE_DETECT_MODE_SIMPLE},
 };
+
+/* Persist controls across requests. DataContext slots are reused in a ring
+ * and may contain settings from older requests, so they cannot provide
+ * defaults for omitted controls. */
+struct ActiveSettings {
+    bool aeManual = false;
+    int64_t manualExpTimeUs = 0;
+    int32_t manualIso = 0;
+
+    int32_t flickerModeCtrl = controls::AeFlickerModeOff;
+    /* -1: no manual flicker period has ever been set. AeFlickerPeriod's
+     * contract is that Manual mode with no period set leaves cancellation
+     * off, not some guessed region. */
+    int32_t flickerPeriodUs = -1;
+
+    bool awbEnable = true;
+    int32_t awbModeCtrl = controls::AwbModeAuto;
+    float colorMatrix[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    float colorGains[2] = {1.0f, 1.0f};
+
+    int32_t afModeCtrl = controls::AfModeAuto;
+};
+
+static std::mutex sActiveSettingsLock;
+static std::map<int, ActiveSettings> sActiveSettings;
+
+static ActiveSettings& activeSettingsFor(int cameraId) {
+    std::lock_guard<std::mutex> lock(sActiveSettingsLock);
+    return sActiveSettings[cameraId];
+}
 
 template <typename T>
 static bool getCtlValue(T halValue, const ValuePair<T>* table, int tableCount, int* ctrlValue) {
@@ -127,23 +157,15 @@ void ParameterConverter::fillLensStaticMetadata(int cameraId, ControlInfoMap::Ma
         if(isValueSupported(mode, controls::draft::LensShadingMapModeValues))
             lensSM.push_back(static_cast<int32_t>(mode));
     }
-    controls[&controls::draft::LensShadingMapMode] = ControlInfo(lensSM);
+    /* ControlInfo(Span<const ControlValue>) is undefined behavior on an
+     * empty span; some sensors do not report supported lens-shading-map
+     * modes. */
+    if (!lensSM.empty())
+        controls[&controls::draft::LensShadingMapMode] = ControlInfo(lensSM);
 
-    str = "lens.info.availableFocalLengths";
-    auto vFocalLength = icamera::PlatformData::getFloatStaticMetadata(cameraId, str);
-    std::vector<ControlValue> fLength;
-    for (auto len : vFocalLength) {
-        fLength.push_back(static_cast<float>(len));
-    }
-    controls[&controls::LensFocalLength] = ControlInfo(fLength);
-
-    str = "lens.info.minimumFocusDistance";
-    auto vMFD = icamera::PlatformData::getFloatStaticMetadata(cameraId, str);
-    float minimumFocusDistance = vMFD.size() > 0 ? vMFD[0] : 10.0f;
-
-    float infiniteFocusDistance = 0.1f;
-    controls[&controls::LensFocusDistance] = ControlInfo(
-        infiniteFocusDistance, std::max(infiniteFocusDistance, minimumFocusDistance), 1.0f);
+    /* libcamera has no LensFocalLength or LensFocusDistance controls
+     * (only LensPosition, below); available focal lengths and the minimum
+     * focus distance are therefore no longer exposed through this adapter. */
 
     // focusDistanceCalibration
     // shadingMapSize
@@ -158,13 +180,9 @@ void ParameterConverter::initializeCapabilities(int cameraId, const ControlList&
 
     // AE
     controls[&controls::AeEnable] = ControlInfo(false, true, true);
-    controls[&controls::AeLocked] = ControlInfo(true, false);
-
-    std::vector<ControlValue> AeModes{
-        static_cast<int32_t>(controls::AeModeOff),
-        static_cast<int32_t>(controls::AeModeOn),
-    };
-    controls[&controls::AeMode] = ControlInfo(AeModes);
+    /* libcamera has no separate AeMode or AeLocked input control: the
+     * HAL's own aeMode==Off/aeForceLock concepts are both already covered by
+     * disabling AeEnable (see controls2DataContext()). */
 
     // controls::AeMeteringMode
     // controls::AeConstraintMode
@@ -202,16 +220,29 @@ void ParameterConverter::initializeCapabilities(int cameraId, const ControlList&
         controls[&controls::DigitalGain] = ControlInfo(1.0f, sensitivityMax / ag[0], 1.0f);
     }
 
-    std::vector<ControlValue> antibandingModes;
+    /* libcamera models flicker avoidance as AeFlickerMode (Off/Manual/
+     * Auto) plus a separate AeFlickerPeriod (manual period in us), not as a
+     * single Off/50Hz/60Hz/Auto enum; see controls2DataContext() and
+     * dataContext2Controls() for the mapping to camera_antibanding_mode_t. */
+    bool haveOff = false, have50 = false, have60 = false, haveAuto = false;
     for (auto mode : metadata->mSupportedAntibandingMode) {
-        int32_t ctrlValue = 0;
-        if (getCtlValue(mode, antibandingModeMap, ARRAY_SIZE(antibandingModeMap), &ctrlValue)) {
-            antibandingModes.push_back(ctrlValue);
+        switch (mode) {
+        case ANTIBANDING_MODE_OFF: haveOff = true; break;
+        case ANTIBANDING_MODE_50HZ: have50 = true; break;
+        case ANTIBANDING_MODE_60HZ: have60 = true; break;
+        case ANTIBANDING_MODE_AUTO: haveAuto = true; break;
+        default: break;
         }
     }
-
-    if (!antibandingModes.empty())
-        controls[&controls::AeAntiBandingMode] = ControlInfo(antibandingModes);
+    std::vector<ControlValue> flickerModes;
+    if (haveOff) flickerModes.push_back(static_cast<int32_t>(controls::AeFlickerModeOff));
+    if (have50 || have60) flickerModes.push_back(static_cast<int32_t>(controls::AeFlickerModeManual));
+    if (haveAuto) flickerModes.push_back(static_cast<int32_t>(controls::AeFlickerModeAuto));
+    if (!flickerModes.empty()) {
+        controls[&controls::AeFlickerMode] = ControlInfo(flickerModes);
+        controls[&controls::AeFlickerPeriod] =
+            ControlInfo(FLICKER_60HZ_PERIOD, FLICKER_50HZ_PERIOD, FLICKER_50HZ_PERIOD);
+    }
 
     // AWB
     controls[&controls::AwbEnable] = ControlInfo(true, false, true);
@@ -230,11 +261,13 @@ void ParameterConverter::initializeCapabilities(int cameraId, const ControlList&
      controls[&controls::draft::AePrecaptureTrigger] =
         ControlInfo(controls::draft::AePrecaptureTriggerValues);
 
-    // controls::ColourGains
+    /* libcamera has no ColorCorrectionMode/ColorCorrectionGains (RGGB)
+     * controls; manual colour correction is expressed as ColourGains (a real
+     * Red/Blue pair, applied only while AwbEnable is false) plus the matrix
+     * below. See controls2DataContext()/convertColorCorrectionParameter(). */
+    controls[&controls::ColourGains] = ControlInfo(0.0f, 100.0f);
     // controls::ColourTemperature
-    controls[&controls::ColorCorrectionGains] = ControlInfo(0.0f, 100.0f);
     controls[&controls::ColourCorrectionMatrix] = ControlInfo(-100.0f, 100.0f);
-    controls[&controls::ColorCorrectionMode] = ControlInfo(controls::ColorCorrectionModeValues);
 
     // AF
     std::vector<ControlValue> afModes;
@@ -267,18 +300,15 @@ void ParameterConverter::initializeCapabilities(int cameraId, const ControlList&
     // controls::Lux
     // controls::Saturation
     // controls::SensorBlackLevels
-    // controls::Sharpness
     // controls::FocusFoM
 
+    /* libcamera has no EdgeMode enum; edge enhancement is exposed as the
+     * continuous Sharpness control instead. See convertEdgeControls() for the
+     * mapping onto icamera's 4 discrete edge levels. */
     str = "edge.availableEdgeModes";
     auto vEM = icamera::PlatformData::getByteStaticMetadata(cameraId, str);
-    std::vector<ControlValue> edgeModes;
-    for (auto mode : vEM) {
-        if(isValueSupported(mode, controls::EdgeModeValues))
-            edgeModes.push_back(static_cast<int32_t>(mode));
-    }
-    if (!edgeModes.empty())
-        controls[&controls::EdgeMode] = ControlInfo(edgeModes);
+    if (!vEM.empty())
+        controls[&controls::Sharpness] = ControlInfo(0.0f, 3.0f, 2.0f);
 
     str = "noiseReduction.availableNoiseReductionModes";
     auto vNRM = icamera::PlatformData::getByteStaticMetadata(cameraId, str);
@@ -292,21 +322,9 @@ void ParameterConverter::initializeCapabilities(int cameraId, const ControlList&
     }
 
     std::vector<ControlValue> aberrationModes;
-    aberrationModes.push_back(static_cast<int32_t>(controls::draft::ColorCorrectionAberrationOff));
+    aberrationModes.push_back(
+        static_cast<int32_t>(controls::draft::ColorCorrectionAberrationModeOff));
     controls[&controls::draft::ColorCorrectionAberrationMode] = ControlInfo(aberrationModes);
-
-    // tone map control
-    str = "tonemap.availableToneMapModes";
-    auto vTMM = icamera::PlatformData::getByteStaticMetadata(cameraId, str);
-    std::vector<ControlValue> toneMapModes;
-    for (auto mode : vTMM) {
-        if(isValueSupported(mode, controls::TonemapModeValues))
-            toneMapModes.push_back(static_cast<int32_t>(mode));
-    }
-    controls[&controls::TonemapMode] = ControlInfo(toneMapModes);
-    controls[&controls::TonemapCurveRed] = ControlInfo(0.0f, 1.0f);
-    controls[&controls::TonemapCurveGreen] = ControlInfo(0.0f, 1.0f);
-    controls[&controls::TonemapCurveBlue] = ControlInfo(0.0f, 1.0f);
 
     // Sensor
     // us, <min, max, default>
@@ -358,19 +376,10 @@ void ParameterConverter::initializeCapabilities(int cameraId, const ControlList&
     Rectangle maxScalerCrop = properties.get(properties::PixelArrayArea).value_or(Rectangle{});
     controls[&controls::ScalerCrop] = ControlInfo(maxScalerCrop, maxScalerCrop, maxScalerCrop);
 
-    std::vector<ControlValue> sceneModes{
-        static_cast<uint8_t>(controls::SceneModeDisabled),
-    };
-
-    std::vector<ControlValue> supported3AModes;
-    str = "control.availableModes";
-    auto v3AMode = icamera::PlatformData::getByteStaticMetadata(cameraId, str);
-    for (auto mode : v3AMode) {
-        if (isValueSupported(static_cast<int32_t>(mode), controls::Mode3AValues)) {
-            supported3AModes.push_back(static_cast<uint8_t>(mode));
-        }
-    }
-
+    /* libcamera has neither SceneMode nor a single Mode3A master switch;
+     * each of AE/AWB/AF is already independently enabled/moded via its own
+     * control (AeEnable, AwbEnable, AfMode==AfModeManual), so there is
+     * nothing left for a scene-mode/3A-mode advertisement to add here. */
     str = "statistics.info.availableFaceDetectModes";
     auto vFaceMode = icamera::PlatformData::getByteStaticMetadata(cameraId, str);
     std::vector<ControlValue> faceDetectModes;
@@ -378,21 +387,11 @@ void ParameterConverter::initializeCapabilities(int cameraId, const ControlList&
         int32_t ctrlValue = 0;
         if (getCtlValue(static_cast<camera_statistics_face_detect_mode_t>(mode), faceDetectModeMap,
                         ARRAY_SIZE(faceDetectModeMap), &ctrlValue)) {
-            if (ctrlValue != controls::draft::FaceDetectModeOff) {
-                sceneModes.push_back(static_cast<uint8_t>(controls::SceneModeFacePriority));
-                // must support use scene mode when SceneModeFacePriority is supported
-                supported3AModes.push_back(static_cast<uint8_t>(controls::Mode3AUseSceneMode));
-            }
             faceDetectModes.push_back(ctrlValue);
         }
     }
     if (!faceDetectModes.empty())
         controls[&controls::draft::FaceDetectMode] = ControlInfo(faceDetectModes);
-
-    controls[&controls::SceneMode] = ControlInfo(sceneModes);
-    if (!supported3AModes.empty()) {
-        controls[&controls::Mode3A] = ControlInfo(supported3AModes);
-    }
 }
 
 void ParameterConverter::initProperties(int cameraId, ControlList& properties) {
@@ -428,10 +427,10 @@ void ParameterConverter::initProperties(int cameraId, ControlList& properties) {
     properties.set(properties::Rotation, rotation);
 
     str = "lens.facing";
-    int32_t value = properties::CameraLocationBack;
+    int32_t value = properties::LocationBack;
     auto facing = PlatformData::getByteStaticMetadata(cameraId, str);
     if (active.size() == 1 && active[0] == LENS_FACING_FRONT)
-        value = properties::CameraLocationFront;
+        value = properties::LocationFront;
     properties.set(properties::Location, value);
 
     std::string sensorName = PlatformData::getSensorName(cameraId);
@@ -450,19 +449,19 @@ void ParameterConverter::convertEdgeControls(const ControlList& controls,
                                              icamera::DataContext* context) {
     if (!context) return;
 
-    /* When in still capture mode , the edgeMode default value should be HQ. In other case,
-       the edgeMode default value should be FAST. The default value corresponds to
-       EDGE_MODE_LEVEL_2.
-       In addition, we use the same level for OFF and ZSL.
-    */
-    uint8_t requestEdgeMode = controls.get(controls::EdgeMode).value_or(controls::EdgeModeFast);
-    icamera::camera_edge_mode_t edgeMode = icamera::EDGE_MODE_LEVEL_2;
-    if ((requestEdgeMode == controls::EdgeModeOff) ||
-        (requestEdgeMode == controls::EdgeModeZeroShutterLag)) {
+    /* libcamera has no EdgeMode enum, only the continuous Sharpness
+     * control (0.0 = no sharpening). Map it onto icamera's 4 discrete edge
+     * levels; the thresholds reproduce the old Off/Fast/HighQuality/ZSL
+     * mapping's levels at a default of 2.0, matching EDGE_MODE_LEVEL_2. */
+    float requestSharpness = controls.get(controls::Sharpness).value_or(2.0f);
+    icamera::camera_edge_mode_t edgeMode;
+    if (requestSharpness <= 0.0f) {
         edgeMode = icamera::EDGE_MODE_LEVEL_4;
-    } else if (requestEdgeMode == controls::EdgeModeFast) {  // todo, only in still capture mode
+    } else if (requestSharpness < 1.5f) {
         edgeMode = icamera::EDGE_MODE_LEVEL_3;
-    } else if (requestEdgeMode == controls::EdgeModeHighQuality) {  // todo, only in video mode
+    } else if (requestSharpness < 2.5f) {
+        edgeMode = icamera::EDGE_MODE_LEVEL_2;
+    } else {
         edgeMode = icamera::EDGE_MODE_LEVEL_1;
     }
 
@@ -496,61 +495,13 @@ void ParameterConverter::convertNRControls(const ControlList& controls,
 
 void ParameterConverter::convertTonemapControls(const ControlList& controls,
                                                 icamera::DataContext* context) {
-    if (!context) return;
-
-    uint8_t mode = controls.get(controls::TonemapMode).value_or(controls::ToneMapModeContrastCurve);
-    camera_tonemap_mode_t tonemapMode;
-    int ret = getHalValue(mode, tonemapModesTable, ARRAY_SIZE(tonemapModesTable), &tonemapMode);
-    if (ret == icamera::OK) {
-        context->mAiqParams.tonemapMode = tonemapMode;
-    }
-
-    if (context->mAiqParams.tonemapMode != TONEMAP_MODE_CONTRAST_CURVE) return;
-
-    icamera::camera_tonemap_curves_t curves;
-    const auto& redCurve = controls.get(controls::TonemapCurveRed);
-    if (redCurve) {
-        curves.rSize = redCurve->size();
-        curves.rCurve = redCurve->data();
-    }
-    const auto& greenCurve = controls.get(controls::TonemapCurveGreen);
-    if (greenCurve) {
-        curves.gSize = greenCurve->size();
-        curves.gCurve = greenCurve->data();
-    }
-    const auto& blueCurve = controls.get(controls::TonemapCurveBlue);
-    if (blueCurve) {
-        curves.bSize = blueCurve->size();
-        curves.bCurve = blueCurve->data();
-    }
-
-    if (curves.rSize > 0 && curves.gSize > 0 && curves.bSize > 0) {
-        if (context->mAiqParams.tonemapMode == icamera::TONEMAP_MODE_CONTRAST_CURVE) {
-            if (curves.rSize > DEFAULT_TONEMAP_CURVE_POINT_NUM ||
-                curves.gSize > DEFAULT_TONEMAP_CURVE_POINT_NUM ||
-                curves.bSize > DEFAULT_TONEMAP_CURVE_POINT_NUM) {
-                LOG(IPU7, Warning) << "user curve size is too big, use default size";
-            }
-
-            int curveSize = sizeof(float) * DEFAULT_TONEMAP_CURVE_POINT_NUM;
-            MEMCPY_S(&context->mAiqParams.tonemapCurveMem[0], curveSize,
-                     curves.rCurve, sizeof(float) * curves.rSize);
-            MEMCPY_S(&context->mAiqParams.tonemapCurveMem[DEFAULT_TONEMAP_CURVE_POINT_NUM],
-                     curveSize, curves.gCurve, sizeof(float) * curves.gSize);
-            MEMCPY_S(&context->mAiqParams.tonemapCurveMem[DEFAULT_TONEMAP_CURVE_POINT_NUM * 2],
-                     curveSize, curves.bCurve, sizeof(float) * curves.bSize);
-            context->mAiqParams.tonemapCurves.rSize
-                = std::min(DEFAULT_TONEMAP_CURVE_POINT_NUM, curves.rSize);
-            context->mAiqParams.tonemapCurves.gSize
-                = std::min(DEFAULT_TONEMAP_CURVE_POINT_NUM, curves.gSize);
-            context->mAiqParams.tonemapCurves.bSize
-                = std::min(DEFAULT_TONEMAP_CURVE_POINT_NUM, curves.bSize);
-        } else {
-            context->mAiqParams.tonemapCurves.rSize = 0;
-            context->mAiqParams.tonemapCurves.gSize = 0;
-            context->mAiqParams.tonemapCurves.bSize = 0;
-        }
-    }
+    /* libcamera has no control to select a tonemap mode or supply
+     * tonemap curves, so this is intentionally a no-op: icamera's own
+     * internal default (TONEMAP_MODE_CONTRAST_CURVE with its default curve)
+     * is left untouched instead of being driven from a (nonexistent)
+     * control. */
+    (void)controls;
+    (void)context;
 }
 
 void ParameterConverter::controls2DataContext(int cameraId, const ControlList& controls,
@@ -561,15 +512,17 @@ void ParameterConverter::controls2DataContext(int cameraId, const ControlList& c
 
     dumpControls(controls);
 
-    uint8_t controlMode = controls.get(controls::Mode3A).value_or(controls::Mode3AAuto);
+    ActiveSettings& active = activeSettingsFor(cameraId);
+
+    /* libcamera has no Mode3A master switch or separate AeMode/AeLocked
+     * controls: AeEnable alone now decides manual vs. auto exposure. An
+     * omitted AeEnable keeps the active setting instead of resetting to
+     * auto. */
     // AE
-    auto aeEnable = controls.get(controls::AeEnable).value_or(true);
-    auto aeMode = controls.get(controls::AeMode).value_or(controls::AeModeOn);
-    context->mAiqParams.aeForceLock = controls.get(controls::AeLocked).value_or(false);
-    context->mAiqParams.aeMode =
-        !aeEnable || controlMode == controls::Mode3AOff || aeMode == controls::AeModeOff
-            ? AE_MODE_MANUAL
-            : AE_MODE_AUTO;
+    bool aeEnable = controls.get(controls::AeEnable).value_or(!active.aeManual);
+    bool enteringManual = !aeEnable && !active.aeManual;
+    active.aeManual = !aeEnable;
+    context->mAiqParams.aeMode = active.aeManual ? AE_MODE_MANUAL : AE_MODE_AUTO;
 
     const auto& ev = controls.get(controls::ExposureValue);
     if (ev && metadata->mEvStep.size() == 2 && metadata->mEvStep[1]) {
@@ -578,27 +531,64 @@ void ParameterConverter::controls2DataContext(int cameraId, const ControlList& c
         context->mAiqParams.evSetting = *ev / step;
     }
 
-    const auto& antibandingMode = controls.get(controls::AeAntiBandingMode);
-    if (antibandingMode) {
-        if (!getHalValue(*antibandingMode, antibandingModeMap, ARRAY_SIZE(antibandingModeMap),
-                         &context->mAiqParams.antibandingMode)) {
-            context->mAiqParams.antibandingMode = ANTIBANDING_MODE_OFF;
-        }
+    /* AeFlickerMode and AeFlickerPeriod persist independently of each other
+     * in ActiveSettings: switching Manual off and back on must not lose a
+     * period set earlier, and a period sent on its own must still apply
+     * while Manual is already active. */
+    active.flickerModeCtrl = controls.get(controls::AeFlickerMode).value_or(active.flickerModeCtrl);
+    const auto& flickerPeriod = controls.get(controls::AeFlickerPeriod);
+    if (flickerPeriod) active.flickerPeriodUs = *flickerPeriod;
+
+    if (active.flickerModeCtrl == controls::AeFlickerModeOff) {
+        context->mAiqParams.antibandingMode = ANTIBANDING_MODE_OFF;
+    } else if (active.flickerModeCtrl == controls::AeFlickerModeAuto) {
+        context->mAiqParams.antibandingMode = ANTIBANDING_MODE_AUTO;
+    } else if (active.flickerPeriodUs >= 0) {
+        context->mAiqParams.antibandingMode =
+            (active.flickerPeriodUs <= (FLICKER_50HZ_PERIOD + FLICKER_60HZ_PERIOD) / 2)
+                ? ANTIBANDING_MODE_60HZ
+                : ANTIBANDING_MODE_50HZ;
+    } else {
+        context->mAiqParams.antibandingMode = ANTIBANDING_MODE_OFF;
     }
 
-    if (context->mAiqParams.aeMode == AE_MODE_MANUAL) {
+    if (active.aeManual) {
         const auto& et = controls.get(controls::ExposureTime);
-        if (et) {
-            context->mAiqParams.manualExpTimeUs = *et;
+        const auto& ag = controls.get(controls::AnalogueGain);
+
+        /* An app switching to manual exposure expects to keep the exposure
+         * and gain AE last converged on, not whatever ActiveSettings still
+         * holds from the previous time manual was entered. Seed from the
+         * latest AE result only on the auto->manual transition; once
+         * manual, an omitted value means keep what's already applied, not
+         * re-seed from AE again on every later frame. */
+        const AiqResult* latestAe = nullptr;
+        if (enteringManual && (!et || !ag)) {
+            latestAe = CameraContext::getInstance(cameraId)->getAiqResultStorage()->getAiqResult();
+            /* getAiqResult() returns a zeroed slot with mSequence == -1
+             * before the first frame; its exposure/gain are not real AE
+             * output and must not be used to fill in a missing value. */
+            if (latestAe && latestAe->mSequence < 0) latestAe = nullptr;
         }
 
-        const auto& ag = controls.get(controls::AnalogueGain);
+        if (et) {
+            active.manualExpTimeUs = *et;
+        } else if (latestAe) {
+            active.manualExpTimeUs =
+                latestAe->mAeResults.exposures[0].exposure[0].exposure_time_us;
+        }
+
         if (ag) {
             /* libcamera use AnalogueGain to set the sensitivity, and DigitalGain is not used
             ** so we set AnalogueGain value to ISO
             */
-            context->mAiqParams.manualIso = *ag;
+            active.manualIso = *ag;
+        } else if (latestAe) {
+            active.manualIso = latestAe->mAeResults.exposures[0].exposure[0].iso;
         }
+
+        context->mAiqParams.manualExpTimeUs = active.manualExpTimeUs;
+        context->mAiqParams.manualIso = active.manualIso;
     }
 
     // controls::AeMeteringMode
@@ -607,43 +597,49 @@ void ParameterConverter::controls2DataContext(int cameraId, const ControlList& c
     // controls::draft::AePrecaptureTrigger);
 
     // AWB
-    // controls::AwbEnable not set by libcamera
-    // controls::AwbLocked
-    // controls::ColourGains
     // controls::ColourTemperature
     // controls::draft::ColorCorrectionAberrationMode
 
-    const auto awbMode = controls.get(controls::AwbMode).value_or(controls::AwbAuto);
-    if (controlMode == controls::Mode3AOff) {
+    /* As with AE above, an omitted AwbEnable/AwbMode/ColourGains/
+     * ColourCorrectionMatrix keeps its active value. */
+    active.awbEnable = controls.get(controls::AwbEnable).value_or(active.awbEnable);
+    active.awbModeCtrl = controls.get(controls::AwbMode).value_or(active.awbModeCtrl);
+
+    if (!active.awbEnable) {
         context->mAiqParams.awbMode = AWB_MODE_MANUAL_COLOR_TRANSFORM;
-    } else if (!getHalValue(awbMode, awbModeMap, ARRAY_SIZE(awbModeMap),
+    } else if (!getHalValue(active.awbModeCtrl, awbModeMap, ARRAY_SIZE(awbModeMap),
                             &context->mAiqParams.awbMode)) {
         context->mAiqParams.awbMode = AWB_MODE_AUTO;
     }
 
-    context->mAiqParams.awbForceLock = controls.get(controls::AwbLocked).value_or(false);
-
-    const float ccMatrixDefault[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
-    const auto& ccMatrix = controls.get(controls::ColourCorrectionMatrix).value_or(ccMatrixDefault);
-    if (ccMatrix.size() == 9) {
+    /* ColourGains/ColourCorrectionMatrix can only be applied while AWB is
+     * disabled; icamera's own AWB algorithm computes these otherwise. */
+    if (!active.awbEnable) {
+        const auto& ccMatrix = controls.get(controls::ColourCorrectionMatrix);
+        if (ccMatrix && ccMatrix->size() == 9) {
+            for (size_t i = 0; i < 9; i++) active.colorMatrix[i] = ccMatrix->data()[i];
+        }
         for (size_t i = 0; i < 9; i++) {
-            context->mAiqParams.manualColorMatrix.color_transform[i / 3][i % 3] = ccMatrix[i];
+            context->mAiqParams.manualColorMatrix.color_transform[i / 3][i % 3] = active.colorMatrix[i];
         }
-    }
 
-    const float gainDefaultValues[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    const auto& ccGains = controls.get(controls::ColorCorrectionGains).value_or(gainDefaultValues);
-    if (ccGains.size() == 4) {
-        for (size_t i = 0; i < 4; i++) {
-            context->mAiqParams.manualColorGains.color_gains_rggb[i] = ccGains[i];
+        /* Real ColourGains is a [Red, Blue] pair; icamera's internal format
+         * is 4 RGGB gains, so the green channels are left at the reference
+         * gain of 1.0. */
+        const auto& ccGains = controls.get(controls::ColourGains);
+        if (ccGains && ccGains->size() == 2) {
+            active.colorGains[0] = ccGains->data()[0];
+            active.colorGains[1] = ccGains->data()[1];
         }
+        context->mAiqParams.manualColorGains.color_gains_rggb[0] = active.colorGains[0];
+        context->mAiqParams.manualColorGains.color_gains_rggb[1] = 1.0f;
+        context->mAiqParams.manualColorGains.color_gains_rggb[2] = 1.0f;
+        context->mAiqParams.manualColorGains.color_gains_rggb[3] = active.colorGains[1];
     }
     // AF
-    const auto afMode = controls.get(controls::AfMode).value_or(controls::AfModeAuto);
-    if (controlMode == controls::Mode3AOff) {
-        context->mAiqParams.afMode = AF_MODE_OFF;
-    } else if (!getHalValue(afMode, afModeMap, ARRAY_SIZE(afModeMap),
-                            &context->mAiqParams.afMode)) {
+    /* As with AwbMode above, an omitted AfMode keeps its active value. */
+    active.afModeCtrl = controls.get(controls::AfMode).value_or(active.afModeCtrl);
+    if (!getHalValue(active.afModeCtrl, afModeMap, ARRAY_SIZE(afModeMap), &context->mAiqParams.afMode)) {
         context->mAiqParams.afMode = AF_MODE_AUTO;
     }
 
@@ -662,7 +658,12 @@ void ParameterConverter::controls2DataContext(int cameraId, const ControlList& c
         }
     }
 
+    /* AfTrigger is a one-shot command, not a mode to persist: an app that
+     * sends Start once and then omits AfTrigger while it waits for the scan
+     * to finish must not have that Start re-applied on every later request.
+     * Resolved fresh from this request alone, every time. */
     const auto& afTrigger = controls.get(controls::AfTrigger);
+    context->mAiqParams.afTrigger = AF_TRIGGER_IDLE;
     if (afTrigger) {
         context->mAiqParams.afTrigger =
             (*afTrigger == controls::AfTriggerStart) ? AF_TRIGGER_START : AF_TRIGGER_CANCEL;
@@ -680,7 +681,6 @@ void ParameterConverter::controls2DataContext(int cameraId, const ControlList& c
     // controls::Contrast
     // controls::Lux
     // controls::Saturation
-    // controls::Sharpness
 
     convertNRControls(controls, context);
 
@@ -702,7 +702,7 @@ void ParameterConverter::controls2DataContext(int cameraId, const ControlList& c
     }
 
     // Lens
-    if (afMode == AF_MODE_OFF) {
+    if (context->mAiqParams.afMode == AF_MODE_OFF) {
         const auto& lensPos = controls.get(controls::LensPosition);
         if (lensPos) {
             context->mAiqParams.focusDistance = *lensPos;
@@ -737,6 +737,24 @@ void ParameterConverter::controls2DataContext(int cameraId, const ControlList& c
     context->mAiqParams.dump();
 }
 
+bool ParameterConverter::isAeManual(int cameraId, const ControlList& controls) {
+    ActiveSettings& active = activeSettingsFor(cameraId);
+    bool aeEnable = controls.get(controls::AeEnable).value_or(!active.aeManual);
+    return !aeEnable;
+}
+
+int32_t ParameterConverter::afModeToControl(icamera::camera_af_mode_t halMode) {
+    int32_t ctrlValue = controls::AfModeAuto;
+    getCtlValue(halMode, afModeMap, ARRAY_SIZE(afModeMap), &ctrlValue);
+    return ctrlValue;
+}
+
+int32_t ParameterConverter::awbModeToControl(icamera::camera_awb_mode_t halMode) {
+    int32_t ctrlValue = controls::AwbModeAuto;
+    getCtlValue(halMode, awbModeMap, ARRAY_SIZE(awbModeMap), &ctrlValue);
+    return ctrlValue;
+}
+
 void ParameterConverter::convertFaceParameters(const FaceDetectionResult* faceResult,
                                                const DataContext* context, ControlList& controls) {
     if (faceResult != nullptr &&
@@ -767,12 +785,12 @@ void ParameterConverter::convertColorCorrectionParameter(const icamera::AiqResul
     }
     controls.set(controls::ColourCorrectionMatrix, correctionMatrix);
 
-    std::array<float, 4> correctionGains;
+    /* ColourGains is a [Red, Blue] pair; the Gr/Gb components of icamera's
+     * internal RGGB gains have no control to report through. */
+    std::array<float, 2> correctionGains;
     correctionGains[0] = aiqResult->mPaResults.color_gains.r;
-    correctionGains[1] = aiqResult->mPaResults.color_gains.gr;
-    correctionGains[2] = aiqResult->mPaResults.color_gains.gb;
-    correctionGains[3] = aiqResult->mPaResults.color_gains.b;
-    controls.set(controls::ColorCorrectionGains, correctionGains);
+    correctionGains[1] = aiqResult->mPaResults.color_gains.b;
+    controls.set(controls::ColourGains, correctionGains);
 }
 
 void ParameterConverter::dataContext2Controls(int cameraId, const DataContext* context,
@@ -789,22 +807,43 @@ void ParameterConverter::dataContext2Controls(int cameraId, const DataContext* c
     controls.set(controls::DigitalGain,
                  aiqResult->mAeResults.exposures[0].exposure[0].digital_gain);
 
-    controls.set(controls::AeAntiBandingMode,
-                 static_cast<int32_t>(context->mAiqParams.antibandingMode));
+    switch (context->mAiqParams.antibandingMode) {
+    case ANTIBANDING_MODE_OFF:
+        controls.set(controls::AeFlickerMode, controls::AeFlickerModeOff);
+        break;
+    case ANTIBANDING_MODE_AUTO:
+        controls.set(controls::AeFlickerMode, controls::AeFlickerModeAuto);
+        break;
+    case ANTIBANDING_MODE_50HZ:
+        controls.set(controls::AeFlickerMode, controls::AeFlickerModeManual);
+        controls.set(controls::AeFlickerPeriod, FLICKER_50HZ_PERIOD);
+        break;
+    case ANTIBANDING_MODE_60HZ:
+        controls.set(controls::AeFlickerMode, controls::AeFlickerModeManual);
+        controls.set(controls::AeFlickerPeriod, FLICKER_60HZ_PERIOD);
+        break;
+    default:
+        break;
+    }
     // controls::AeFlickerDetected
 
     convertColorCorrectionParameter(aiqResult, controls);
 
     // controls::ColourTemperature
 
-    int32_t awbMode = controls::AwbAuto;
+    int32_t awbMode = controls::AwbModeAuto;
     getCtlValue(context->mAiqParams.awbMode, awbModeMap, ARRAY_SIZE(awbModeMap), &awbMode);
     controls.set(controls::AwbMode, awbMode);
 
     // controls::AfPauseState
 
-    // lens
-    controls.set(controls::LensFocusDistance, context->mAiqParams.focusDistance);
+    /* libcamera has no LensFocusDistance control; the applied focus
+     * distance (diopters) is reported via LensPosition instead, in every AF
+     * mode, as its documentation requires. mAfDistanceDiopters is the AIQ
+     * result's own current lens position; context->mAiqParams.focusDistance
+     * is only ever the last manually-requested target, stale outside of
+     * AfModeManual. */
+    controls.set(controls::LensPosition, aiqResult->mAfDistanceDiopters);
 
     // Sensor
     controls.set(controls::FrameDuration, aiqResult->mFrameDuration * 1000); // us -> ns

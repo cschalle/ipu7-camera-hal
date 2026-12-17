@@ -59,7 +59,7 @@ struct Info {
 
 class IPUFrames {
  public:
-    explicit IPUFrames(bool zslEnable);
+    IPUFrames(int cameraId, bool zslEnable);
     ~IPUFrames();
 
     void clear();

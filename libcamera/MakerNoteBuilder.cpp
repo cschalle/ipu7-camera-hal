@@ -43,18 +43,10 @@ void MakerNoteBuilder::buildMakerNoteMedata(int cameraId, int64_t timestamp,
      * write makerNote content only
      */
     icamera::PlatformData::acquireMakernoteData(cameraId, timestamp, pCur, size);
-    if (size > 0) {
-        int totalSize = size + sizeof(MAKERNOTE_ID);
-
-        // size of APP0..APP15, set the APP2 segment size only
-        std::vector<uint16_t> jpegAppSegmentLength(16, 0);
-        jpegAppSegmentLength[2] = totalSize;
-        metadata.set(controls::JpegApplicationSegmentLength,
-                     Span<const uint16_t, 16>(jpegAppSegmentLength));
-
-        mMakernoteData.resize(totalSize);
-        metadata.set(controls::JpegApplicationSegmentContent, mMakernoteData);
-    }
+    /* libcamera has no control to inject an APP segment / maker note
+     * into the encoded JPEG's EXIF data, so the computed maker note data
+     * (above) is currently unused; this function is otherwise a no-op. */
+    (void)metadata;
 }
 
 } /* namespace libcamera */

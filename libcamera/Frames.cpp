@@ -28,9 +28,9 @@ namespace libcamera {
 
 LOG_DECLARE_CATEGORY(IPU7)
 
-IPUFrames::IPUFrames(bool zslEnable) : mZslCapture(nullptr) {
+IPUFrames::IPUFrames(int cameraId, bool zslEnable) : mZslCapture(nullptr) {
     if (zslEnable) {
-        mZslCapture = new ZslCapture;
+        mZslCapture = new ZslCapture(cameraId);
     }
 
     for (uint8_t i = 0; i < kMaxProcessingRequest; i++) {

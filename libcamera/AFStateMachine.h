@@ -25,6 +25,10 @@ namespace libcamera {
 
 typedef int64_t usecs_t;
 
+/* Internal sentinel for a request that omits AfTrigger; never report it as a
+ * control value. */
+enum { kAfTriggerNone = 0xff };
+
 /**
  * \struct AfControls
  *
@@ -63,7 +67,9 @@ class AFModeBase {
  protected:
     AfControls mLastAfControls;
     uint8_t mCurrentAfState;
-    int32_t mLensState;
+    /* libcamera has no LensState control to report this through; kept
+     * purely as internal state (see AFStateMachine.cpp). */
+    bool mLensState;
     usecs_t mLastActiveTriggerTime; /**< in useconds */
     uint32_t mFramesSinceTrigger;
 };

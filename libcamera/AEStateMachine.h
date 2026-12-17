@@ -23,6 +23,30 @@
 
 namespace libcamera {
 
+/* libcamera has no Mode3A master switch or separate AeMode input
+ * control; this adapter's own internal state-machine plumbing below uses
+ * these purely as its own sentinel values in their place. controlMode is
+ * driven from the AeEnable control (see Camera3AMetadata.cpp). */
+enum { kControlModeOff = 0, kControlModeAuto = 1 };
+enum { kAeModeOff = 0, kAeModeOn = 1 };
+
+/* libcamera's AeState is only Idle/Searching/Converged (tied to
+ * ExposureTimeMode/AnalogueGainMode manual/auto, no lock/flash/precapture
+ * concept at all) -- a much simpler model than the Android-camera3-style
+ * Inactive/Searching/Converged/Locked/FlashRequired/Precapture one this
+ * adapter is written against, and it lives in controls::AeState, not
+ * controls::draft::AeState. mCurrentAeState below keeps tracking the richer
+ * internal model via these sentinels; updateResult() maps it down to a real
+ * controls::AeState value when reporting it. */
+enum {
+    kAeStateInactive = 0,
+    kAeStateSearching = 1,
+    kAeStateConverged = 2,
+    kAeStateLocked = 3,
+    kAeStateFlashRequired = 4,
+    kAeStatePrecapture = 5,
+};
+
 /**
  * \struct AeControls
  *

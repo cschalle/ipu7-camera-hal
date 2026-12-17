@@ -194,6 +194,7 @@ void PrivacyControl::run() {
 }
 
 void PrivacyControl::updateMetadataResult(ControlList& metadata) {
-    metadata.set(controls::LensState, 0);
+    /* libcamera has no LensState control to report through. */
+    (void)metadata;
 }
 }  // namespace libcamera

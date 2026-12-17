@@ -28,7 +28,7 @@ AWBStateMachine::AWBStateMachine(int cameraId)
     LOG(IPU7MetaData, Debug) << "<id" << mCameraId << ">" << __func__;
     mCurrentAwbMode = &mAutoMode;
     CLEAR(mLastAwbControls);
-    mLastAwbControls.awbMode = controls::AwbAuto;
+    mLastAwbControls.awbMode = controls::AwbModeAuto;
 }
 
 AWBStateMachine::~AWBStateMachine() {
@@ -37,7 +37,7 @@ AWBStateMachine::~AWBStateMachine() {
 
 int AWBStateMachine::processState(uint8_t controlMode, uint8_t sceneMode,
                                        const AwbControls& awbControls) {
-    if (controlMode == controls::Mode3AOff) {
+    if (controlMode == kAwbControlModeOff) {
         mCurrentAwbMode = &mOffMode;
         if (controlMode != mLastControlMode)
             LOG(IPU7MetaData, Debug) << __func__ << ": Set AWB offMode: controlMode = "
@@ -73,7 +73,6 @@ AWBModeBase::AWBModeBase()
 void AWBModeBase::updateResult(ControlList& controls) {
     LOG(IPU7MetaData, Debug) << __func__ << ": current AWB state is: " << mCurrentAwbState;
     controls.set(controls::AwbMode, mLastAwbControls.awbMode);
-    controls.set(controls::AwbLocked, static_cast<bool>(mLastAwbControls.awbLock));
     controls.set(controls::draft::AwbState, mCurrentAwbState);
 }
 
@@ -95,7 +94,7 @@ int AWBModeOff::processState(uint8_t controlMode, uint8_t sceneMode,
     mLastSceneMode = sceneMode;
     mLastControlMode = controlMode;
 
-    if (controlMode == controls::Mode3AOff) resetState();
+    if (controlMode == kAwbControlModeOff) resetState();
 
     return 0;
 }
@@ -105,6 +104,8 @@ int AWBModeOff::processResult(bool converged, ControlList& controls) {
 
     mCurrentAwbState = controls::draft::AwbStateInactive;
     updateResult(controls);
+    /* AwbLocked is only reported while the AWB algorithm is running, per its
+     * documented contract; it is not running in Off mode. */
 
     return 0;
 }
@@ -124,18 +125,19 @@ int AWBModeAuto::processState(uint8_t controlMode, uint8_t sceneMode,
     }
 
     if (awbControls.awbLock) {
-        mCurrentAwbState = controls::draft::AwbLocked;
-    } else if (awbControls.awbMode != mLastAwbControls.awbMode ||
-               (controlMode == controls::Mode3AUseSceneMode && sceneMode != mLastSceneMode)) {
+        mCurrentAwbState = controls::draft::AwbStateLocked;
+    } else if (awbControls.awbMode != mLastAwbControls.awbMode) {
+        /* libcamera has no SceneMode, so a scene-mode change can no
+         * longer be a reason to reset state here. */
         resetState();
     } else {
         switch (mCurrentAwbState) {
-            case controls::draft::AwbLocked:
+            case controls::draft::AwbStateLocked:
                 mCurrentAwbState = controls::draft::AwbStateInactive;
                 break;
             case controls::draft::AwbStateInactive:
             case controls::draft::AwbStateSearching:
-            case controls::draft::AwbConverged:
+            case controls::draft::AwbStateConverged:
                 // do nothing
                 break;
             default:
@@ -154,14 +156,14 @@ int AWBModeAuto::processResult(bool converged, ControlList& controls) {
     int32_t awbState = mCurrentAwbState;
 
     switch (mCurrentAwbState) {
-        case controls::draft::AwbLocked:
+        case controls::draft::AwbStateLocked:
             // do nothing
             break;
             case controls::draft::AwbStateInactive:
             case controls::draft::AwbStateSearching:
-            case controls::draft::AwbConverged:
+            case controls::draft::AwbStateConverged:
             if (converged)
-                mCurrentAwbState = controls::draft::AwbConverged;
+                mCurrentAwbState = controls::draft::AwbStateConverged;
             else
                 mCurrentAwbState = controls::draft::AwbStateSearching;
             break;
@@ -171,6 +173,9 @@ int AWBModeAuto::processResult(bool converged, ControlList& controls) {
     }
 
     updateResult(controls);
+    /* AwbLocked is only reported while the AWB algorithm is running, which
+     * it is here (Auto mode); report the actual lock state. */
+    controls.set(controls::AwbLocked, mCurrentAwbState == controls::draft::AwbStateLocked);
     if (awbState != mCurrentAwbState) {
         LOG(IPU7MetaData, Debug) << __func__ << " AWB state has changed " << awbState
                                  << " -> " << mCurrentAwbState;

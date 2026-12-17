@@ -23,6 +23,13 @@
 
 namespace libcamera {
 
+/* libcamera has no Mode3A master switch; this adapter's own internal
+ * state-machine plumbing below uses this purely as its own sentinel value in
+ * its place. controlMode is driven from the AwbEnable control (see
+ * Camera3AMetadata.cpp). Named distinctly from AEStateMachine.h's equivalent
+ * since both headers are included together there. */
+enum { kAwbControlModeOff = 0, kAwbControlModeAuto = 1 };
+
 /**
  * \struct AwbControls
  *

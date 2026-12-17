@@ -35,6 +35,18 @@ class ParameterConverter {
                                      const icamera::FaceDetectionResult* faceResult,
                                      const icamera::AiqResult* aiqResult, ControlList& controls);
 
+    /* Resolves the same omitted-means-no-change AeEnable fallback that
+     * controls2DataContext() applies, without requiring it to have already
+     * run for this request. Used by ZslCapture, which is consulted before
+     * processControls()/controls2DataContext() runs for the current frame. */
+    static bool isAeManual(int cameraId, const ControlList& controls);
+
+    /* Reverse of the tables controls2DataContext() uses to resolve AfMode/
+     * AwbMode, for reporting the icamera-level value controls2DataContext()
+     * already resolved back as the control value it came from. */
+    static int32_t afModeToControl(icamera::camera_af_mode_t halMode);
+    static int32_t awbModeToControl(icamera::camera_awb_mode_t halMode);
+
     static void dumpControls(const ControlList& controls);
     static void dumpControlInfoMap(const ControlInfoMap& controls);
     static void dumpControlIdMap(const ControlIdMap& ids);

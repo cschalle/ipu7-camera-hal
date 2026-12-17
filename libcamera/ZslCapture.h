@@ -45,7 +45,7 @@ struct ZslInfo {
 
 class ZslCapture {
  public:
-    ZslCapture();
+    explicit ZslCapture(int cameraId);
     ~ZslCapture();
 
     void registerFrameInfo(unsigned int frameNumber, const ControlList& controls);
@@ -63,6 +63,8 @@ class ZslCapture {
 
     static const uint64_t kZslDefaultLookbackNs = 420000000;  /* 420ms */
     static const uint64_t kZslLookbackLengthNs = 150000000;  /* 150ms */
+
+    int mCameraId;
 
     mutable Mutex mMutex;
 

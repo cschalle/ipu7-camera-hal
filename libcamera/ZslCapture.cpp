@@ -19,11 +19,13 @@
 #include <libcamera/base/log.h>
 #include <libcamera/control_ids.h>
 
+#include "ParameterConverter.h"
+
 namespace libcamera {
 
 LOG_DECLARE_CATEGORY(IPU7)
 
-ZslCapture::ZslCapture() {
+ZslCapture::ZslCapture(int cameraId) : mCameraId(cameraId) {
     LOG(IPU7, Debug) << "Construct " << __func__;
 }
 
@@ -32,16 +34,13 @@ ZslCapture::~ZslCapture() {
 }
 
 bool ZslCapture::isManualExposureSettings(const ControlList& controls) {
-    uint8_t controlMode = controls.get(controls::Mode3A).value_or(controls::Mode3AAuto);
-    bool aeEnabled = controls.get(controls::AeEnable).value_or(true);
-    auto aeMode = controls.get(controls::AeMode).value_or(controls::AeModeOn);
-
-    bool manualExpo = !aeEnabled || controlMode == controls::Mode3AOff ||
-                      aeMode == controls::AeModeOff;
-
-    bool aeLocked = controls.get(controls::AeLocked).value_or(false);
-
-    return manualExpo || aeLocked;
+    /* IPUFrames::create() calls registerFrameInfo() (and this) before
+     * processControls()/ParameterConverter::controls2DataContext() runs for
+     * the current frame, so this can't just read back what that resolved.
+     * ParameterConverter::isAeManual() applies the same omitted-means-
+     * no-change fallback independently, against its own persistent record
+     * of what's actually applied. */
+    return ParameterConverter::isAeManual(mCameraId, controls);
 }
 
 void ZslCapture::registerFrameInfo(unsigned int frameNumber, const ControlList& controls) {
@@ -79,20 +78,25 @@ void ZslCapture::update3AStatus(unsigned int frameNumber, const ControlList& met
         mZslInfoMap[frameNumber].isAfStable = false;
         mZslInfoMap[frameNumber].isAwbStable = false;
 
-        uint8_t aeState =
-            metadata.get(controls::draft::AeState).value_or(controls::draft::AeStateInactive);
-        if (aeState == controls::draft::AeStateConverged) {
+        /* AEStateMachine now reports controls::AeState (not
+         * draft::AeState, which doesn't exist upstream); see
+         * AEStateMachine.cpp's updateResult(). */
+        uint8_t aeState = metadata.get(controls::AeState).value_or(controls::AeStateIdle);
+        if (aeState == controls::AeStateConverged) {
             mZslInfoMap[frameNumber].isAeStable = true;
         }
 
-        uint8_t afState = metadata.get(controls::AfState).value_or(controls::AfTriggerIdle);
+        /* afState holds AfState values (compared below); the fallback
+         * previously used an AfTrigger value instead, a pre-existing type
+         * mismatch. */
+        uint8_t afState = metadata.get(controls::AfState).value_or(controls::AfStateIdle);
         if (afState == controls::AfStateFocused) {
             mZslInfoMap[frameNumber].isAfStable = true;
         }
 
         uint8_t awbState =
             metadata.get(controls::draft::AwbState).value_or(controls::draft::AwbStateInactive);
-        if (awbState == controls::draft::AwbConverged) {
+        if (awbState == controls::draft::AwbStateConverged) {
             mZslInfoMap[frameNumber].isAwbStable = true;
         }
     }
