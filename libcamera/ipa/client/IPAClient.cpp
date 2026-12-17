@@ -16,6 +16,7 @@
 
 #include "IPAClient.h"
 
+#include <span>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,8 @@
 #include <libcamera/internal/ipa_manager.h>
 #include <libcamera/ipa/ipu7_ipa_interface.h>
 #include <libcamera/ipa/ipu7_ipa_proxy.h>
+
+#include "libcamera/internal/pipeline_handler.h"
 
 #include "libcamera/internal/framebuffer.h"
 
@@ -97,10 +100,15 @@ void IPAClient::SyncMessage::unmapBuffers(const std::vector<unsigned int>& ids) 
     mClient->unmapBuffers(ids);
 }
 
+void IPAClient::SyncMessage::createIpa() {
+    mClient->createIpa();
+}
+
 IPAClient::IPAClient(PipelineHandler* handler)
     : mPipelineHandler(handler),
       mValidated(false),
-      mIPAFine(false) {
+      mIPAFine(false),
+      mIpaCreated(false) {
     LOG(IPAIPU, Debug) << "IPAClient";
 
     std::string filename("validateIPA");
@@ -112,6 +120,11 @@ IPAClient::IPAClient(PipelineHandler* handler)
     mSyncMessage->moveToThread(this);
 
     start();
+    /* Block until the IPA proxy has actually been created (or definitely
+     * failed to be) on this object's own thread, before isIPAFine() can
+     * reach validate(), which would otherwise queue a mapBuffers() call
+     * that dereferences mIpa unconditionally (see createIpa()/isIPAFine()). */
+    mSyncMessage->invokeMethod(&SyncMessage::createIpa, ConnectionTypeBlocking);
     LOG(IPAIPU, Debug) << "IPAClient started";
 }
 
@@ -130,18 +143,21 @@ IPAClient::~IPAClient() {
 }
 
 void IPAClient::init(uint32_t bufferId) {
+    if (!mIpa) return;
     mIpa->init(bufferId);
     mIpa->start();
 }
 
 void IPAClient::exitIPA() {
-    mIpa->stop();
+    if (mIpa) mIpa->stop();
     mIpa = nullptr;
 
     exit();
 }
 
 bool IPAClient::isIPAFine() {
+    if (!mIpaCreated) return false;
+
     if (!mValidated) {
         validate();
         mValidated = true;
@@ -171,17 +187,28 @@ void IPAClient::validate() {
     }
 }
 
-void IPAClient::run() {
-    LOG(IPAIPU, Debug) << "Load IPA Proxy in IPAClient";
-
+void IPAClient::createIpa() {
 #ifdef HAVE_CHROME_OS
     mIpa = IPAManager::createIPA<ipa::ipu7::IPAProxyIPU7>(
         mPipelineHandler, IPU7_IPA_VERSION, IPU7_IPA_VERSION, true, IPCPipeUnixSocket::kCpuPath);
 #else
-    mIpa = IPAManager::createIPA<ipa::ipu7::IPAProxyIPU7>(mPipelineHandler, IPU7_IPA_VERSION,
-                                                          IPU7_IPA_VERSION);
+    mIpa = mPipelineHandler->createIPA<ipa::ipu7::IPAProxyIPU7>(IPU7_IPA_VERSION,
+                                                                 IPU7_IPA_VERSION);
 #endif
+    if (!mIpa) {
+        /* createIPA() returns nullptr if the module is missing or the proxy
+         * is invalid; mIpaCreated stays false, and isIPAFine() reports that
+         * without ever touching mIpa again. */
+        LOG(IPAIPU, Error) << "Failed to create the IPU7 IPA proxy";
+        return;
+    }
+
     mIpa->requestReady.connect(this, &IPAClient::returnRequestReady);
+    mIpaCreated = true;
+}
+
+void IPAClient::run() {
+    LOG(IPAIPU, Debug) << "Load IPA Proxy in IPAClient";
 
     exec();
 }
@@ -195,7 +222,11 @@ bool IPAClient::allocShmMem(const std::string& name, int size, void** addr,
     }
 
     std::vector<IPABuffer> ipaBuffer;
-    ipaBuffer.emplace_back(buffer->cookie(), buffer->planes());
+    /* IPABuffer's generated constructor takes a std::vector<Plane>, which
+     * buffer->planes()'s std::span can't bind to directly. */
+    const std::span<const FrameBuffer::Plane> &planes = buffer->planes();
+    ipaBuffer.emplace_back(buffer->cookie(),
+                            std::vector<FrameBuffer::Plane>(planes.begin(), planes.end()));
 
     mSyncMessage->invokeMethod(&SyncMessage::mapBuffers, ConnectionTypeBlocking, ipaBuffer);
 

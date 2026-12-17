@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <condition_variable>
 #include <map>
 #include <mutex>
 #include <string>
@@ -46,8 +47,8 @@ class IPAClientWorker {
     IAlgoClient* mIAlgoClient;
     std::string mName;
 
-    /* each cmd must return in 5s */
-    const static uint64_t kWaitTimeout = 5;  // 5s
+    /* Each command must complete within 5s. */
+    static constexpr uint64_t kWaitTimeout = 5;  // 5s
     std::mutex mWaitLock;
     std::condition_variable mWaitCallDone;
 

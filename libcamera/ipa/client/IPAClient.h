@@ -90,6 +90,7 @@ class IPAClient : public IAlgoClient, public Thread {
 
         void mapBuffers(const std::vector<IPABuffer>& buffers);
         void unmapBuffers(const std::vector<unsigned int>& ids);
+        void createIpa();
 
      private:
         IPAClient* mClient;
@@ -100,6 +101,7 @@ class IPAClient : public IAlgoClient, public Thread {
 
  private:
     void validate();
+    void createIpa();
 
     void returnRequestReady(const ipa::ipu7::IPACmdInfo& cmdInfo, int ret);
     void initClientWorkerMap(int cameraId, int tuningMode, IPAClientWorkerMaps& clientWorkerMaps);
@@ -114,6 +116,10 @@ class IPAClient : public IAlgoClient, public Thread {
 
     bool mValidated;
     bool mIPAFine;
+    /* Set on this object's own thread, by createIpa(); read everywhere else
+     * only after the blocking invokeMethod() in the constructor that runs
+     * it has returned, which is also what makes the write visible here. */
+    bool mIpaCreated;
     struct {
         std::string filename;
         void* memAddr;

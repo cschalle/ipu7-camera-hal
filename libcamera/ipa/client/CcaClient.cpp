@@ -137,7 +137,7 @@ ia_err IntelCca::init(const cca::cca_init_params& initParams) {
     return static_cast<ia_err>(ret);
 }
 
-ia_err IntelCca::reinitAic(uint32_t aicId) {
+ia_err IntelCca::reinitAic(int32_t aicId) {
     LOG1("<id%d> @%s, tuningMode:%d, aicId:%d", mCameraId, __func__, mTuningMode, aicId);
 
     intel_cca_reinit_aic_data* params =

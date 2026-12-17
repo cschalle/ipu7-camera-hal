@@ -17,6 +17,7 @@
 #include "Frames.h"
 
 #include <linux/videodev2.h>
+#include <span>
 
 #include <libcamera/base/log.h>
 #include <libcamera/request.h>
@@ -102,7 +103,7 @@ bool IPUFrames::getBuffer(Info* info, const icamera::stream_t& halStream, FrameB
                           icamera::camera_buffer_t* buf) {
     if (!info || !frameBuffer || !buf) return false;
 
-    const std::vector<FrameBuffer::Plane> &planes = frameBuffer->planes();
+    const std::span<const FrameBuffer::Plane> &planes = frameBuffer->planes();
     if (planes.size() == 0 || planes[0].fd.get() < 0) return false;
 
     buf->s = halStream;

@@ -23,6 +23,7 @@
 #include <sys/types.h>
 
 #include <memory>
+#include <span>
 #include <string>
 
 #include <libcamera/base/log.h>
@@ -111,7 +112,7 @@ std::shared_ptr<FrameBuffer> IPAMemory::allocateBuffer(const std::string& name, 
 
 void IPAMemory::freeBuffer(const std::string& name, const std::shared_ptr<FrameBuffer>& buffer,
                            void* addr) {
-    const std::vector<FrameBuffer::Plane> &planes = buffer->planes();
+    const std::span<const FrameBuffer::Plane> &planes = buffer->planes();
     releaseShmMem(name, planes[0].length, addr);
 }
 

@@ -52,7 +52,7 @@ class IntelCca {
     static void releaseInstance(int cameraId, TuningMode mode);
 
     ia_err init(const cca::cca_init_params& initParams);
-    ia_err reinitAic(uint32_t aicId);
+    ia_err reinitAic(int32_t aicId);
 
     ia_err setStatsParams(const cca::cca_stats_params& params);
 

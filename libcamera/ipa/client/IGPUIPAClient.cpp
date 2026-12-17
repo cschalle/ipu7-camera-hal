@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+#include "libcamera/internal/pipeline_handler.h"
+
 #include "IGPUHeader.h"
 namespace libcamera {
 
@@ -104,8 +106,11 @@ int IGPUIPAClient::init() {
 
 int IGPUIPAClient::IpaProxy::init(PipelineHandler* handler) {
     LOG(GPUClient, Debug) << " IpaProxy " << __func__;
-    mIpa = IPAManager::createIPA<ipa::igpu::IPAProxyGPU>(
-        handler, IGPU_IPA_VERSION, IGPU_IPA_VERSION, true, IPCPipeUnixSocket::kGpuPath);
+    mIpa = handler->createIPA<ipa::igpu::IPAProxyGPU>(IGPU_IPA_VERSION, IGPU_IPA_VERSION);
+    if (!mIpa) {
+        LOG(GPUClient, Warning) << "Failed to create the GPU IPA proxy";
+        return -1;
+    }
     int ret = mIpa->init(IC2_LIB_PATH);
     if (ret) {
         mIpa = nullptr;

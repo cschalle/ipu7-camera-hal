@@ -439,15 +439,10 @@ bool IPU7CameraData::acquireDevice() {
     }
     // CSI_META_E
 
-    if (m3AControl->init() != icamera::OK) {
-        LOG(IPU7, Error) << "Init 3A Unit falied";
-        return false;
-    }
-
-    if (mLensCtrl->init() != icamera::OK) {
-        LOG(IPU7, Error) << "Init Lens falied";
-        return false;
-    }
+    /* AiqUnitBase::init() and LensHw::start() both return void in the
+     * current HAL; neither can report a failure here to propagate. */
+    m3AControl->init();
+    mLensCtrl->start();
 
     return true;
 }
@@ -898,7 +893,9 @@ int IPU7CameraData::deviceConfigure(stream_config_t* streamList) {
         }
     }
 
-    if (mProducer->configure(producerConfigs, configModes) < 0) {
+    /* StreamSource::configure() takes only the stream map in the current
+     * HAL; configModes is still used below (m3AControl/mProcessingUnit). */
+    if (mProducer->configure(producerConfigs) < 0) {
         LOG(IPU7, Error) << "Device Configure failed";
         return icamera::BAD_VALUE;
     }
@@ -988,16 +985,12 @@ std::map<uuid, stream_t> IPU7CameraData::selectProducerConfig(const stream_confi
     // Select the output format.
     PlatformData::selectISysFormat(mCameraId, biggestStream.format);
 
-    // Use the ISYS output if it's provided in media config section of config file.
-    stream_t mainConfig = PlatformData::getISysOutputByPort(mCameraId, MAIN_INPUT_PORT_UID);
+    /* The current HAL has no PlatformData::getISysOutputByPort(), so there
+     * is no preconfigured ISYS output to read; the best resolution is now
+     * always computed below instead. */
+    stream_t mainConfig = {};
     mainConfig.memType = biggestStream.memType;
     mainConfig.field = biggestStream.field;
-
-    if (mainConfig.width != 0 && mainConfig.height != 0) {
-        producerConfigs[MAIN_INPUT_PORT_UID] = mainConfig;
-        LOG(IPU7, Debug) << "mcId" << mcId << " select the biggest stream";
-        return producerConfigs;
-    }
 
     camera_resolution_t producerRes = PlatformData::getISysBestResolution(
         mCameraId, biggestStream.width, biggestStream.height, biggestStream.field);
@@ -1546,6 +1539,10 @@ bool PipelineHandlerIPU7::match(DeviceEnumerator* enumerator) {
         LOG(IPU7, Info) << "IPA connection is successful";
     } else {
         LOG(IPU7, Error) << "IPA connection is not successful";
+        /* mHalInitialized is still false, so the destructor won't clean
+         * this up (see ~PipelineHandlerIPU7()); do it here instead of
+         * leaking the client and its thread. */
+        IPAClient::removeInstance();
         return false;
     }
 
@@ -1557,6 +1554,7 @@ bool PipelineHandlerIPU7::match(DeviceEnumerator* enumerator) {
         } else {
             LOG(IPU7, Error) << "GPU IPA connection failed";
             IGPUIPAClient::removeInstance();
+            IPAClient::removeInstance();
             return false;
         }
     }
