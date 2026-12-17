@@ -86,3 +86,48 @@ jobs:
           make -j16
           make rpm
           make install
+
+  build-libcamera-pipeline:
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: intel/ipu7-camera-bins
+          ref: main
+          path: bins
+
+      - uses: actions/checkout@v4
+        with:
+          path: hal
+
+      - name: Install prerequisite packages
+        run: |
+          apt-get update -q
+          echo "" | apt-get install -qy git build-essential cmake meson ninja-build \
+            pkg-config python3-yaml python3-ply python3-jinja2 libyaml-dev openssl \
+            libexpat-dev libjsoncpp-dev libgles2-mesa-dev libopengl-dev libegl1-mesa-dev \
+            libdrm-dev
+
+      - name: Build the HAL's camhalipu75xa static library
+        timeout-minutes: 10
+        run: |
+          cd "${GITHUB_WORKSPACE}/hal"
+          mkdir build && cd build
+          cmake -DIPU_VER=ipu75xa -DBUILD_CAMHAL_PLUGIN=ON -DIPU_VERSIONS="ipu75xa" \
+                -DUSE_STATIC_GRAPH=ON -DUSE_STATIC_GRAPH_AUTOGEN=ON \
+                -DDYNAMIC_PAC_BUFFERS=10 ..
+          VERBOSE=1 make -j"$(nproc)" camhalipu75xa_static
+        env:
+          PKG_CONFIG_PATH: ${{ github.workspace }}/bins/lib/pkgconfig
+
+      - name: Clone upstream libcamera
+        run: git clone --depth 1 https://gitlab.freedesktop.org/camera/libcamera.git "${GITHUB_WORKSPACE}/libcamera"
+
+      - name: Build libcamera/ against upstream libcamera
+        timeout-minutes: 10
+        env:
+          HAL_DIR: ${{ github.workspace }}/hal
+          BINS_DIR: ${{ github.workspace }}/bins
+          LIBCAMERA_DIR: ${{ github.workspace }}/libcamera
+        run: sh "${HAL_DIR}/ci/build-libcamera-pipeline.sh"
