@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <cerrno>
 #include <memory>
 #include <vector>
 
@@ -91,6 +92,10 @@ class IPU7CameraData : public Camera::Private, public icamera::EventListener {
 
     void initializeCapabilities();
     std::vector<SizeRange> availableStreamSizes(const PixelFormat &pixelFormat) const;
+
+    /* false if construction bailed out early, e.g. because MediaControl
+     * could not be initialized; such a camera must not be registered. */
+    bool isValid() const { return mProducer != nullptr; }
 
     void start();
     void stop();
@@ -264,13 +269,31 @@ class PipelineHandlerIPU7 : public PipelineHandler {
 IPU7CameraData::IPU7CameraData(PipelineHandler* pipe, int32_t cameraId)
     : Camera::Private(pipe),
       mCameraId(cameraId),
+      mProducer(nullptr),
       mProcessingUnit(nullptr),
+      mLensCtrl(nullptr),
+      mSensorCtrl(nullptr),
+      mSofSource(nullptr),
+      m3AControl(nullptr),
+      mCsiMetaDevice(nullptr),
       mStreamNum(0),
+      mRequestThread(nullptr),
+      mResultThread(nullptr),
       mScheduler(nullptr),
+      mCamera3AMetadata(nullptr),
       mCameraStarted(false),
       mPrivacyStarted(false) {
     LOG(IPU7, Info) << "<id" << mCameraId << ">@" << __func__;
 
+    /* mCameraStream is otherwise only zeroed in acquireDevice(), which never
+     * runs for a camera that is only enumerated (e.g. --list) and not
+     * acquired; the destructor then deletes uninitialized pointers. */
+    CLEAR(mCameraStream);
+
+    /* If MediaControl fails to init, every pointer below stays null (set
+     * above) and isValid() reports false, so registerCameras() can skip
+     * this camera instead of leaving the destructor to delete whatever
+     * garbage would otherwise be here. */
     icamera::MediaControl* mc = icamera::MediaControl::getInstance();
     if (!mc) {
         LOG(IPU7, Error) << "MediaControl init failed";
@@ -313,6 +336,11 @@ IPU7CameraData::IPU7CameraData(PipelineHandler* pipe, int32_t cameraId)
 IPU7CameraData::~IPU7CameraData() {
     LOG(IPU7, Info) << "<id" << mCameraId << ">@" << __func__;
 
+    /* mResultHandler is bound to mResultThread; its destructor queries that
+     * thread, so it must be destroyed before the thread is deleted. Left to
+     * the implicit member destructor it would run after this body returns,
+     * i.e. after mResultThread is already gone. */
+    mResultHandler.reset();
     delete mResultThread;
     // Clear the media control when close the device.
     MediaControl* mc = MediaControl::getInstance();
@@ -358,14 +386,18 @@ void IPU7CameraData::start() {
 
 void IPU7CameraData::stop() {
     // mCameraStarted is accessed only in capture thread, no need to lock
-    if (!mCameraStarted) return;
+    if (mCameraStarted) {
+        mCameraStarted = false;
+        if (mPrivacyStarted)
+            mPrivacyControl->stop();
+        else
+            stopStream();
+    }
 
-    mCameraStarted = false;
-    if (mPrivacyStarted)
-        mPrivacyControl->stop();
-    else
-        stopStream();
-
+    /* The scheduler, request thread and result thread are all started in
+     * start(), independently of whether a buffer was ever queued, so they
+     * must be stopped and joined here too even if mCameraStarted never
+     * became true. */
     mScheduler->stop();
     mRequestThread->requestStop();
     mResultThread->exit();
@@ -1442,7 +1474,13 @@ int PipelineHandlerIPU7::configure(Camera* camera, CameraConfiguration* c) {
 
         data->mStreamToStreamIndexMap[cfg.stream()] = i;
     }
-    if (data->mStreamList.num_streams > 0) data->configure(&data->mStreamList);
+    if (data->mStreamList.num_streams > 0) {
+        int ret = data->configure(&data->mStreamList);
+        if (ret != icamera::OK) {
+            LOG(IPU7, Error) << "Device configure failed: " << ret;
+            return -EINVAL;
+        }
+    }
 
     return 0;
 }
@@ -1519,10 +1557,15 @@ bool PipelineHandlerIPU7::match(DeviceEnumerator* enumerator) {
 
 int PipelineHandlerIPU7::registerCameras() {
     int numCameras = PlatformData::numberOfCameras();
+    int numRegistered = 0;
 
     for (int cameraId = 0; cameraId < numCameras; cameraId++) {
         const std::string cameraName = std::string("camera") + std::to_string(cameraId);
         std::unique_ptr<IPU7CameraData> data = std::make_unique<IPU7CameraData>(this, cameraId);
+        if (!data->isValid()) {
+            LOG(IPU7, Error) << "Camera[" << cameraId << "] failed to initialize, skipping";
+            continue;
+        }
         data->initializeCapabilities();
 
         std::set<Stream*> streams;
@@ -1538,8 +1581,9 @@ int PipelineHandlerIPU7::registerCameras() {
 
         registerCamera(std::move(camera));
         LOG(IPU7, Info) << "Registered Camera[" << cameraId << "] \"" << cameraName << "\"";
+        numRegistered++;
     }
-    return numCameras ? 0 : -ENODEV;
+    return numRegistered ? 0 : -ENODEV;
 }
 
 bool PipelineHandlerIPU7::acquireDevice(Camera *camera) {
