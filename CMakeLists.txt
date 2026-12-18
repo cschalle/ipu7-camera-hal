@@ -409,5 +409,16 @@ endif()
 
 endforeach() #IPU_VERSIONS
 
+# /dev/ipu7-psys* and the dma-buf heap are on subsystems the distro's
+# default udev rules don't cover, so only root can open them without this.
+install(FILES ${PROJECT_SOURCE_DIR}/cmake/udev/70-ipu7-psys.rules
+        DESTINATION ${CMAKE_INSTALL_PREFIX}/lib/udev/rules.d)
+
 set(CPACK_GENERATOR "RPM")
+set(CPACK_RPM_POST_INSTALL_SCRIPT_FILE ${PROJECT_SOURCE_DIR}/cmake/udev/post-install.sh)
+set(CPACK_RPM_POST_UNINSTALL_SCRIPT_FILE ${PROJECT_SOURCE_DIR}/cmake/udev/post-uninstall.sh)
+# CPack's default RPM dir-ownership exclusions stop at /usr/lib, not below it,
+# so without this it claims /usr/lib/udev and /usr/lib/udev/rules.d, which are
+# already owned by systemd-udev.
+set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION /usr/lib/udev /usr/lib/udev/rules.d)
 include(CPack)

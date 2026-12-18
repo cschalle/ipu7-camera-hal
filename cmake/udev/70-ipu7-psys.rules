@@ -1,0 +1,11 @@
+# /dev/ipu7-psys* is created by the intel_ipu7_psys kernel driver under the
+# intel-ipu7-psys subsystem, not video4linux, so the distro's default rules
+# (which grant the active session access to video4linux/media devices via
+# the uaccess tag) never apply to it. Without this, only root can open it,
+# and camhal's PSysDevice::open() fails with EACCES for every other user.
+SUBSYSTEM=="intel-ipu7-psys", KERNEL=="ipu7-psys*", GROUP="video", MODE="0660", TAG+="uaccess"
+
+# The libcamera pipeline handler allocates PSYS output buffers from the
+# kernel's dma-buf heap (ProcessingUnit can't self-export them the way a V4L2
+# capture device can), so it needs access to the heap device too.
+SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660", TAG+="uaccess"
