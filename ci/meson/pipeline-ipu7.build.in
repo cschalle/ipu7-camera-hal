@@ -173,6 +173,12 @@ ipu7_adapter_args = [
     '-DGRC_IPU75XA',
     '-DPAC_ENABLE',
     '-DSTATIC_GRAPH_USE_IA_AIC_TYPES',
+    # Must match CMakeLists.txt's LINUX_PRIVACY_MODE option (ON by default):
+    # it changes the member layout of CameraStream and others (see
+    # CameraStream.h), and ipu75xa.a below is built by that CMake build, not
+    # this one. A mismatch here allocates and constructs those types with
+    # two different sizes, corrupting the heap.
+    '-DLINUX_PRIVACY_MODE',
     # Compile-only CI check: this path is never read at build time.
     '-DCAMERA_DEFAULT_CFG_PATH="/etc/camera/ipu75xa/"',
     # Not '-DIPA_SANDBOXING': that would also need src/3a/MakerNote.h's own
