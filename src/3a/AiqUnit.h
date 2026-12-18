@@ -16,7 +16,7 @@
 
 #pragma once
 #ifdef IPA_SANDBOXING
-#include "IntelCcaWorker.h"
+#include "libcamera/ipa/client/CcaClient.h"
 #else
 #include "modules/algowrapper/IntelCca.h"
 #endif

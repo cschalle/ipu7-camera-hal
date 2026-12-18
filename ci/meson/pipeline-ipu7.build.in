@@ -181,11 +181,7 @@ ipu7_adapter_args = [
     '-DLINUX_PRIVACY_MODE',
     # Compile-only CI check: this path is never read at build time.
     '-DCAMERA_DEFAULT_CFG_PATH="/etc/camera/ipu75xa/"',
-    # Not '-DIPA_SANDBOXING': that would also need src/3a/MakerNote.h's own
-    # sandboxed branch, which #includes IntelCcaWorker.h -- a file that
-    # does not exist anywhere in this repo's history. That gap is separate
-    # from, and blocks, exercising ipa/client/{IPAClient,IGPUIPAClient}.cpp
-    # here; see the commit message.
+    '-DIPA_SANDBOXING',
     '-Wno-non-virtual-dtor',
     '-Wno-shadow',
     '-Wno-sign-compare',
