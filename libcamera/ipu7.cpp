@@ -15,11 +15,17 @@
  */
 
 #include <cerrno>
+#include <cstring>
 #include <memory>
 #include <span>
 #include <vector>
 
 #include <queue>
+
+#include <fcntl.h>
+#include <linux/dma-heap.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 #include <libcamera/base/log.h>
 #include <libcamera/base/mutex.h>
@@ -117,6 +123,7 @@ class IPU7CameraData : public Camera::Private, public icamera::EventListener {
                               ControlList& metadata);
     int qbuf(icamera::camera_buffer_t** ubuffer, int bufferNum);
     int dqbuf(int streamId, icamera::camera_buffer_t** ubuffer);
+    int exportFrameBuffers(Stream* stream, std::vector<std::unique_ptr<FrameBuffer>> *buffers);
 
  public:
     int32_t mCameraId;
@@ -1494,9 +1501,79 @@ int PipelineHandlerIPU7::configure(Camera* camera, CameraConfiguration* c) {
 int PipelineHandlerIPU7::exportFrameBuffers(Camera* camera, Stream* stream,
                                             std::vector<std::unique_ptr<FrameBuffer>> *buffers) {
     LOG(IPU7, Info) << "exportFrameBuffers()";
-    UNUSED(camera);
-    UNUSED(stream);
-    UNUSED(buffers);
+
+    IPU7CameraData *data = cameraData(camera);
+    return data->exportFrameBuffers(stream, buffers);
+}
+
+int IPU7CameraData::exportFrameBuffers(Stream* stream,
+                                       std::vector<std::unique_ptr<FrameBuffer>> *buffers) {
+    auto iter = mStreamToStreamIndexMap.find(stream);
+    if (iter == mStreamToStreamIndexMap.end()) {
+        LOG(IPU7, Error) << "exportFrameBuffers: unknown stream " << stream;
+        return -EINVAL;
+    }
+    unsigned int streamId = iter->second;
+    const icamera::stream_t &streamConf = mStreamList.streams[streamId];
+
+    const PixelFormatInfo &formatInfo = PixelFormatInfo::info(stream->configuration().pixelFormat);
+    unsigned int count = stream->configuration().bufferCount;
+
+    /* Streams routed through the PSYS (ProcessingUnit) can't self-export a
+     * buffer the way a raw V4L2 capture device can: BufferQueue::allocateMemory(),
+     * which ProcessingUnit inherits unmodified, is a deliberate stub that
+     * always returns -1 ("Not support this function in Psys and SWProcessor").
+     * Allocate from the kernel's dma-buf heap instead and hand the HAL the fd
+     * as V4L2_MEMORY_DMABUF at queue time (already done in
+     * IPUFrames::getBuffer(), independently of how the fd was obtained). */
+    UniqueFD heapFd(::open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC));
+    if (heapFd.get() < 0) {
+        LOG(IPU7, Error) << "exportFrameBuffers: failed to open /dev/dma_heap/system: "
+                         << strerror(errno);
+        return -ENOMEM;
+    }
+
+    for (unsigned int i = 0; i < count; i++) {
+        struct dma_heap_allocation_data allocData = {};
+        allocData.len = streamConf.size;
+        allocData.fd_flags = O_RDWR | O_CLOEXEC;
+
+        int ret = ::ioctl(heapFd.get(), DMA_HEAP_IOCTL_ALLOC, &allocData);
+        if (ret < 0) {
+            LOG(IPU7, Error) << "exportFrameBuffers: failed to allocate buffer " << i
+                             << " for stream " << streamId << ": " << strerror(errno);
+            buffers->clear();
+            return -ENOMEM;
+        }
+
+        /* One real dma-buf fd backs the whole buffer; share it (refcounted,
+         * no dup) across every colour plane libcamera expects for this
+         * format, same as libcamera's own V4L2VideoDevice::createBuffer()
+         * does for a single-planar V4L2 buffer with multiple colour planes. */
+        SharedFD fd(std::move(allocData.fd));
+
+        std::vector<FrameBuffer::Plane> planes;
+        if (formatInfo.isValid() && formatInfo.numPlanes() > 1) {
+            unsigned int offset = 0;
+            for (unsigned int p = 0; p < formatInfo.numPlanes(); p++) {
+                FrameBuffer::Plane plane;
+                plane.fd = fd;
+                plane.offset = offset;
+                plane.length = formatInfo.planeSize(streamConf.height, p, streamConf.stride);
+                offset += plane.length;
+                planes.push_back(plane);
+            }
+        } else {
+            FrameBuffer::Plane plane;
+            plane.fd = fd;
+            plane.offset = 0;
+            plane.length = streamConf.size;
+            planes.push_back(plane);
+        }
+
+        buffers->push_back(std::make_unique<FrameBuffer>(planes));
+    }
+
     return 0;
 }
 
