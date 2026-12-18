@@ -9,7 +9,7 @@ ipu7_ipa_includes = [
 ]
 
 ipu7_ipa_local_include = [
-    libcamera_generated_ipa_headers,
+    libcamera_ipa_headers,
 ]
 
 ipu7_ipa_dependencies = [
@@ -41,7 +41,7 @@ ipu7_ipa_args = [
     '-DPAC_ENABLE',
 ]
 
-ia_cca = cc.find_library('ia_cca', required : true)
+ia_cca = cc.find_library('ia_cca-ipu75xa', required : true)
 
 ipu7_ipa_dependencies += [
     ia_cca,
@@ -50,6 +50,7 @@ ipu7_ipa_dependencies += [
 igpu_ipa_includes = [
     ipa_includes,
     libipa_includes,
+    '../../libcamera/pipeline/ipu7/include/ia_imaging/',
 ]
 
 igpu_ipa_sources = files([
@@ -58,7 +59,7 @@ igpu_ipa_sources = files([
 ])
 
 igpu_ipa_local_include = [
-    libcamera_generated_ipa_headers,
+    libcamera_ipa_headers,
 ]
 
 igpu_ipa_local_include += [

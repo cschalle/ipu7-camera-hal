@@ -52,7 +52,7 @@ IPAServerThread::~IPAServerThread() {
     LOG(IPAIPU, Debug) << " " << __func__ << " stopped " << mName.c_str();
 }
 
-void IPAServerThread::sendRequest(uint32_t cmd, const Span<uint8_t>& mem) {
+void IPAServerThread::sendRequest(uint32_t cmd, const std::span<uint8_t>& mem) {
     MutexLocker locker(mMutex);
     LOG(IPAIPU, Debug) << "sendRequest cmd " << cmd << " " << mName.c_str() << " this " << this;
 

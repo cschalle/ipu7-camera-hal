@@ -52,7 +52,7 @@ class IPAServer : public IIPAServerCallback {
 
     int init(uint8_t* data);
 
-    int sendRequest(int cameraId, int tuningMode, uint32_t cmd, const Span<uint8_t>& mem);
+    int sendRequest(int cameraId, int tuningMode, uint32_t cmd, const std::span<uint8_t>& mem);
     void returnRequestReady(int cameraId, int tuningMode, uint32_t cmd, int ret) override;
     void* getBuffer(uint32_t bufferId) override;
 

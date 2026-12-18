@@ -46,7 +46,7 @@ int IPAServer::init(uint8_t* data) {
     return 0;
 }
 
-int IPAServer::sendRequest(int cameraId, int tuningMode, uint32_t cmd, const Span<uint8_t>& mem) {
+int IPAServer::sendRequest(int cameraId, int tuningMode, uint32_t cmd, const std::span<uint8_t>& mem) {
     LOG(IPAIPU, Debug) << " " << __func__ << " cameraId " << cameraId << " tuningMode "
                        << tuningMode << " data " << mem.data();
 

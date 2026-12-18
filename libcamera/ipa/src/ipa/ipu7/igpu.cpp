@@ -113,7 +113,6 @@ extern "C" {
 const struct IPAModuleInfo ipaModuleInfo = {
     IPA_MODULE_API_VERSION,
     IGPU_IPA_VERSION,
-    "PipelineHandlerIPU7",
     "igpu",
 };
 

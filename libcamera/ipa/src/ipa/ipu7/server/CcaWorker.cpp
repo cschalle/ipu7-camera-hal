@@ -56,7 +56,7 @@ CcaWorker::~CcaWorker() {
     mServerToClientPayloadMap.clear();
 }
 
-int CcaWorker::sendRequest(uint32_t cmd, const Span<uint8_t>& mem) {
+int CcaWorker::sendRequest(uint32_t cmd, const std::span<uint8_t>& mem) {
     LOG(IPAIPU, Debug) << " " << __func__ << " cmd " << cmd;
 
     mIPAServerThreadMap[cmd]->sendRequest(cmd, mem);
@@ -229,13 +229,12 @@ int CcaWorker::configAIC(uint8_t* pData, int dataSize) {
     int32_t aicId = 0;
 
     intel_cca_aic_control_data* params = reinterpret_cast<intel_cca_aic_control_data*>(pData);
-    if (params->kernelOffset.offsetHandle >= 0) {
-        params->kernelOffset.offsetBuffer =
-            static_cast<uint32_t*>(mIPACallback->getBuffer(params->kernelOffset.offsetHandle));
-        if (!params->kernelOffset.offsetBuffer) {
-            LOG(IPAIPU, Error) << "failed to get offsetBuffer";
-            return static_cast<int>(ia_err_argument);
-        }
+    /* offsetHandle is unsigned; this is unconditional, not a validity check. */
+    params->kernelOffset.offsetBuffer =
+        static_cast<uint32_t*>(mIPACallback->getBuffer(params->kernelOffset.offsetHandle));
+    if (!params->kernelOffset.offsetBuffer) {
+        LOG(IPAIPU, Error) << "failed to get offsetBuffer";
+        return static_cast<int>(ia_err_argument);
     }
 
     ia_err ret = getTerminalBuf(params);

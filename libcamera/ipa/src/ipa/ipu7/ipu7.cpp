@@ -112,7 +112,7 @@ void* IPAIPU::getBuffer(uint32_t bufferId) {
         return nullptr;
     }
 
-    Span<uint8_t> mem = it->second.planes()[0];
+    std::span<uint8_t> mem = it->second.planes()[0];
 
     return mem.data();
 }
@@ -126,7 +126,7 @@ int IPAIPU::init(const uint32_t bufferId) {
         return -1;
     }
 
-    Span<uint8_t> mem = it->second.planes()[0];
+    std::span<uint8_t> mem = it->second.planes()[0];
 
     return mIPAServer->init(mem.data());
 }
@@ -146,7 +146,7 @@ void IPAIPU::sendRequest(const IPACmdInfo& cmdInfo) {
         return;
     }
 
-    Span<uint8_t> mem = it->second.planes()[0];
+    std::span<uint8_t> mem = it->second.planes()[0];
 
     mIPAServer->sendRequest(cmdInfo.cameraId, cmdInfo.tuningMode, cmdInfo.cmd, mem);
 }
@@ -196,7 +196,6 @@ extern "C" {
 const struct IPAModuleInfo ipaModuleInfo = {
     IPA_MODULE_API_VERSION,
     IPU7_IPA_VERSION,
-    "PipelineHandlerIPU7",
     "ipu7",
 };
 
