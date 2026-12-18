@@ -45,6 +45,7 @@
 #include "libcamera/internal/pipeline_handler.h"
 #include "libcamera/internal/request.h"
 #include <libcamera/internal/formats.h>
+#include <libcamera/internal/framebuffer.h>
 
 #include "Frames.h"
 #ifdef IPA_SANDBOXING
@@ -568,6 +569,17 @@ void IPU7CameraData::bufferReady(unsigned int streamId) {
     Info* info = mFrameInfo->find(buffer->frameNumber);
     if (info && info->outBuffers.find(streamId) != info->outBuffers.end()) {
         FrameBuffer* frameBuffer = info->outBuffers[streamId];
+
+        /* camera_buffer_t carries no per-plane bytesused: this HAL always
+         * fills the whole configured buffer for raw/YUV output, unlike a
+         * variable-length codec, so each plane's full length is correct here. */
+        FrameMetadata &metadata = frameBuffer->_d()->metadata();
+        metadata.status = FrameMetadata::FrameSuccess;
+        metadata.sequence = static_cast<unsigned int>(buffer->sequence);
+        metadata.timestamp = buffer->timestamp;
+        for (size_t i = 0; i < frameBuffer->planes().size() && i < metadata.planes().size(); i++)
+            metadata.planes()[i].bytesused = frameBuffer->planes()[i].length;
+
         pipe()->completeBuffer(info->request, frameBuffer);
 
         mFrameInfo->bufferReady(buffer->frameNumber, streamId);
