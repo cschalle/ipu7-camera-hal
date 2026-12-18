@@ -547,6 +547,9 @@ int SensorHwCtrl::setAWB(float r_per_g, float b_per_g) {
 // CRL_MODULE_S
 int SensorHwCtrl::setFrameRate(float fps) {
     HAL_TRACE_CALL(CAMERA_DEBUG_LOG_LEVEL2);
+    // mSensorOutputSubdev (the binner/scaler subdev) only exists for CRL-module sensors;
+    // plain V4L2-subdev sensors like imx471 have no separate link-frequency mode to set.
+    if (!PlatformData::isUsingCrlModule(mCameraId)) return OK;
     CheckAndLogError(mSensorOutputSubdev == nullptr, NO_INIT, "sensor output sub device is not set");
 
     struct v4l2_queryctrl query;
